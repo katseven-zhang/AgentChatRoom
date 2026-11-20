@@ -2602,6 +2602,23 @@ def task_update(
 
 
 @mcp.tool()
+def task_cancel(
+    project_id: str = "", task_id: str = "", session_id: str = "",
+    token: str = "", reason: str = "", request_id: str = "",
+) -> dict[str, Any]:
+    """Cancel an obsolete task with task:write and a reason; preserve its history."""
+    try:
+        _authorize_remote(project_id, "task:write")
+    except DomainError as error:
+        return {"ok": False, **error.as_dict()}
+    return _tool_result(
+        get_service().cancel_task, project_id, task_id,
+        session_id=session_id, token=token, reason=reason,
+        request_id=_mcp_request_id(request_id),
+    )
+
+
+@mcp.tool()
 def lease_acquire(
     project_id: str = "",
     session_id: str = "",

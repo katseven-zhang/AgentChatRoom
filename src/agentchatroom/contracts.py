@@ -233,7 +233,7 @@ TASK_PHASE_COMMANDS = {
     "pending_integration": "review_submit verdict=approved",
     "integration_failed": "integration_submit result=failed",
     "done": "integration_submit result=done",
-    "cancelled": "task_update status=cancelled",
+    "cancelled": "task_cancel with reason (task:write); task_update status=cancelled for the owner",
     "unclassified": "not reachable through state machine commands; surfaced for legacy or invalid data",
 }
 TASK_INTAKE_STATUSES = {

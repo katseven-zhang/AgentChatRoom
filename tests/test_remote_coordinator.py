@@ -88,6 +88,32 @@ def call(public, token, name, **arguments):
     return result.get("structuredContent") or json.loads(result["content"][0]["text"])
 
 
+def test_remote_publish_scope_can_cancel_an_obsolete_task(remote, tmp_path):
+    local, public, service, _app = remote
+    project = service.create_project(root_path=str(tmp_path), name="Cancellation")
+    tokens, _client, _form = authorize(local, public, ["room:read", "task:publish"])
+    token = tokens["access_token"]
+    task = call(
+        public, token, "task_create", project_id=project["id"],
+        title="Obsolete", description="Superseded", acceptance_criteria=["unused"],
+    )["result"]["task"]
+    result = call(
+        public, token, "task_cancel", project_id=project["id"],
+        task_id=task["id"], reason="Superseded by a replacement",
+    )
+    assert result["ok"], result
+    assert result["result"]["task"]["status"] == "cancelled"
+    audit = service.query_audit(project["id"], task_id=task["id"])["events"]
+    assert any(event["event_type"] == "task.cancelled" for event in audit)
+    read_only, _client, _form = authorize(local, public, ["room:read"])
+    rejected = call(
+        public, read_only["access_token"], "task_cancel", project_id=project["id"],
+        task_id=task["id"], reason="retry",
+    )
+    assert rejected["ok"] is False
+    assert rejected["error"]["code"] == "remote_scope_required"
+
+
 def test_discovery_unauthenticated_mcp_and_management_boundary(remote):
     _local, public, _service, _app = remote
     metadata = public.get("/.well-known/oauth-authorization-server").json()

@@ -100,7 +100,7 @@ def test_web_add_project_issues_without_pasting_raw_config():
     # 增量结果弹窗与场景引导按真实用户视角描述下一步。
     assert "增量接入提示词（交给已配置的 Agent）" in javascript
     assert "签发并生成增量提示词" in javascript
-    assert "无需粘贴现有配置" in javascript
+    assert "由 Agent 合并到客户端现有配置" in javascript
     # 两种场景保持可区分：首次配置生成完整配置；恢复连接不再出现在向导中。
     assert "签发并生成接入提示词" in javascript
 
@@ -117,7 +117,7 @@ def test_web_first_setup_requires_a_real_agent_display_name():
     assert "Agent 显示名称（首次接入且不关联成员时必填）" in markup
     assert 'id="token-agent-name"' in markup
     assert 'id="token-agent-name-group" hidden' in markup
-    assert "接入格式标签不能充当身份名称" in markup
+    assert "填写实际使用的 Agent 名称" in markup
     assert "function deriveTokenCredentialName(" in javascript
     assert "name: deriveTokenCredentialName(member)" in javascript
 
@@ -304,35 +304,20 @@ assert.notEqual(generic.softwareKey, 'standard-mcp-');
     run = subprocess.run(["node", str(harness)], capture_output=True, text=True)
     assert run.returncode == 0, run.stderr
     assert "nameOwner" in javascript
-    assert "沿用现有身份合并接入" in javascript
+    assert "请关联该历史 Agent" in javascript
 
 
-def test_frontend_exposes_every_reachable_transport_and_client_profile():
-    """#357: every advertised transport must be selectable and usable.
-
-    The transport tabs used to ship HTTP only while `localMcpAssistantSupported`
-    required `integrationTransport === "local"` and a profile carrying
-    `local_config`. The assistant was therefore unreachable, and
-    `local_mcp_profile_unsupported` was the only reachable outcome, yet
-    /api/v1/config/public still advertised `local_mcp_config_assistant`.
-    """
+def test_frontend_uses_one_generic_http_onboarding_flow():
     markup = (WEB_DIR / "index.html").read_text(encoding="utf-8")
     javascript = (WEB_DIR / "app.js").read_text(encoding="utf-8")
     assert '<option value="migrate_http">' not in markup
-    for transport in ("http", "local", "remote"):
-        assert f'data-integration-transport="{transport}"' in markup, transport
-    # A per-client profile selector, or the local assistant stays unreachable.
-    assert 'id="integration-client-profile"' in markup
-    assert "function renderIntegrationProfileOptions()" in javascript
-    assert "state.integration.profiles" in javascript
-    # Transport availability is served, not hard-coded.
-    assert "transports.streamable_http" in javascript
-    assert "transports.remote_stdio_bridge" in javascript
-    # Selecting a client that has no managed path must say so rather than
-    # offering an apply button that would 404.
-    assert "local_config" in javascript
-    assert 'state.integrationOnboardingMode === "migrate_http"' in javascript
-    assert 'item.dataset.integrationTransport === "http"' in javascript
+    assert 'id="integration-client-profile"' not in markup
+    assert 'id="token-config-format"' not in markup
+    assert 'id="integration-local-assistant"' not in markup
+    assert 'state.integrationFormat = "generic"' in javascript
+    assert 'const profileId = "generic"' in javascript
+    assert "本机 HTTP 直连" in markup
+    assert "OAuth" in markup
 
 
 def test_web_theme_text_contrast_is_readable():
@@ -431,15 +416,15 @@ def test_web_bootstrap_and_phase_one_local_agent_hooks_are_complete():
     assert 'api("/api/v1/auth/status")' in javascript
     assert 'id="login-username"' not in markup
     assert 'autocomplete="current-password"' in markup
-    assert "function renderIntegrationJoin()" in javascript
-    assert 'data-integration-transport="http"' in markup
-    assert 'data-integration-transport="local"' in markup
-    assert 'data-integration-transport="remote"' in markup
-    assert "streamable_http_config_text" in javascript
-    assert "remote_bridge_config_text" in javascript
+    assert "async function openIntegrationDialog()" in javascript
+    assert "本机 HTTP 直连" in markup
+    assert 'data-integration-transport="local"' not in markup
+    assert 'data-integration-transport="remote"' not in markup
+    assert "integrations/mcp/issued-prompt" in javascript
+    assert "loadIssuedServerPrompt" in javascript
     assert 'id="token-config-value"' in markup
     assert "签发并生成接入提示词" in markup
-    assert '<section class="integration-section onboarding-section" hidden>' in markup
+    assert '<section class="integration-section onboarding-section" hidden>' not in markup
     # #358: the per-Project mapping is built by the generator, which is also
     # where the credentials are encoded; the browser sends them as data.
     integrations_source = (WEB_DIR.parent / "integrations.py").read_text(
@@ -455,11 +440,11 @@ def test_web_bootstrap_and_phase_one_local_agent_hooks_are_complete():
     assert 'payload.host_key = "<stable-host-key>"' not in javascript
     assert 'payload.host_name = "<computer-name>"' not in javascript
     assert '"<path-to-project-on-this-computer>"' not in javascript
-    assert "function renderProjectInstructions()" in javascript
+    assert "function renderProjectInstructions()" not in javascript
     assert 'localStorage.getItem("agentchatroom.projectKey")' not in javascript
     assert 'localStorage.setItem("agentchatroom.projectKey"' not in javascript
-    assert 'id="integration-project-rules-code"' in markup
-    assert 'model: "<actual model or unknown>"' in javascript
+    assert 'id="integration-project-rules-code"' not in markup
+    assert 'model: "<actual model or unknown>"' not in javascript
     assert "function messageModelBadge(event)" in javascript
     assert "模型未上报" in javascript
     assert "event.payload?.model_display_name" in javascript
@@ -807,32 +792,30 @@ def test_web_supports_human_reading_and_guided_interactions():
     assert "snapshot.agent_identities" in javascript
     assert "当前连接" in javascript
     assert "累计" in javascript and "次接入" in javascript
-    assert 'app.css?v=1.0.0-central54' in markup
-    assert 'app.js?v=1.0.0-central55' in markup
+    assert 'app.css?v=1.0.0-central55' in markup
+    assert 'app.js?v=1.0.0-central56' in markup
     assert len(re.findall(r'<script\b[^>]*src="/assets/app\.js', markup)) == 1
     assert 'id="task-history-filter"' in markup
     assert "function loadTaskHistory(" in javascript
     assert "function renderHistoryEvidence(" in javascript
     assert "data-copy-event" in javascript
     assert "data-open-event" in javascript
-    assert "function renderIntegrationTabs()" in javascript
+    assert "async function openIntegrationDialog()" in javascript
     # #140：单一「通用（标准 MCP）」不再渲染成无切换意义的客户端选择行。
     assert 'id="integration-format-tabs"' not in markup
     assert "querySelector(\".integration-tabs\")" not in javascript
     assert '<option value="reconnect">' not in markup
     assert "state.integration.profiles" in javascript
-    assert 'id="integration-onboarding-prompt"' in markup
-    assert "当前场景的接入指令" in markup
-    assert '<section class="integration-section onboarding-section" hidden>' in markup
+    assert 'id="integration-onboarding-prompt"' not in markup
     assert "复制生成的整段提示词" in markup
     assert "Project↔Token" in javascript
     assert "受权限限制时返回可直接粘贴的配置文本" not in markup
     assert 'id="token-config-copy"' in markup
     assert "这段提示词包含当前项目" not in markup
-    assert "function renderOnboardingPrompt()" in javascript
-    assert "onboarding_prompts" in javascript
-    assert 'class="integration-fallback integration-advanced"' in markup
-    assert "高级手动配置" in markup
+    assert "async function renderIssuedHttpConfig()" in javascript
+    assert "integrations/mcp/issued-prompt" in javascript
+    assert 'class="integration-fallback integration-advanced"' not in markup
+    assert "高级手动配置" not in markup
     assert 'id="token-project-context"' in markup
     assert "所属 Project：${escapeHtml(projectName)}" in javascript
     assert 'id="token-permissions-dialog"' in markup
@@ -954,40 +937,24 @@ def test_web_project_creation_uses_the_real_folder_and_local_picker():
     assert ".path-picker-control" in stylesheet
 
 
-def test_web_local_mcp_assistant_separates_write_reload_and_presence_states():
+def test_web_onboarding_delegates_configuration_to_agent():
     javascript = (WEB_DIR / "app.js").read_text(encoding="utf-8")
     markup = (WEB_DIR / "index.html").read_text(encoding="utf-8")
     stylesheet = (WEB_DIR / "app.css").read_text(encoding="utf-8")
 
-    assert 'id="integration-local-assistant"' in markup
+    assert 'id="integration-local-assistant"' not in markup
     assert '>接入 Agent</button>' in markup
     assert '<h2 id="integration-dialog-title">接入 Agent</h2>' in markup
-    assert 'data-integration-transport="http"' in markup
-    assert 'data-integration-transport="local"' in markup
-    assert 'data-integration-transport="remote"' in markup
+    assert 'id="integration-transport-tabs"' not in markup
     assert '连接方式' in markup
     assert 'id="integration-http-token-guide"' in markup
     assert 'id="integration-open-token-button"' in markup
-    assert 'id="integration-local-refresh"' in markup
-    assert 'id="integration-local-apply"' in markup
-    assert "function renderLocalMcpPlan()" in javascript
-    assert "function refreshLocalMcpPlan(" in javascript
-    assert "function applyLocalMcpPlan()" in javascript
-    assert "/integrations/mcp/local/${encodeURIComponent(profileId)}/plan" in javascript
-    assert "/integrations/mcp/local/${encodeURIComponent(profileId)}/apply" in javascript
-    assert "只新增或更新 mcpServers.agentchatroom" in javascript
-    assert "配置存在不代表客户端当前已经连接" in javascript
-    assert "当前 Room 尚未连接" in javascript
-    assert "Presence 不是当前模型对话同步" in javascript
-    assert "浏览器无法观察" in javascript
-    assert 'id="integration-local-facts"' in markup
-    assert "function renderLocalMcpFacts(" in javascript
-    assert "软件配置" in javascript
-    assert "进程连接" in javascript
-    assert "Room Session" in javascript
-    assert "当前对话同步" in javascript
+    assert 'id="integration-local-refresh"' not in markup
+    assert 'id="integration-local-apply"' not in markup
+    assert 'id="token-config-retry"' in markup
+    assert "/onboarding-members`" in javascript
+    assert "关联历史 Agent" in markup
     assert "room_bootstrap" in javascript
-    assert "不会自动提权" in javascript
     assert ".local-mcp-assistant" in stylesheet
     assert ".local-mcp-facts" in stylesheet
     assert '.local-mcp-fact[data-state="ready"]' in stylesheet
@@ -1045,7 +1012,7 @@ def test_web_sse_and_project_switch_guard_stale_snapshots():
     assert 'event.key === "ArrowRight"' in javascript
     assert "alreadyKnown && previousId" in javascript
     assert "streamVisible" in javascript
-    assert "profile.software_key" in javascript
+    assert "profile?.software_key" in javascript
     assert 'replaceAll("_", "-")' not in javascript
     assert "--danger:" in stylesheet
     assert 'maxlength="20000"' in markup
@@ -2600,8 +2567,8 @@ def test_web_local_mcp_assistant_offers_generic_only():
     assert "选择客户端并完成本机 MCP 配置" not in markup
     assert "使用 HTTP 直连（url + Project 凭据包）" in markup
     # generic profile keeps the full onboarding flow wired
-    assert "renderIntegrationTabs()" in javascript
-    assert "integration-onboarding-prompt" in markup
+    assert "renderHttpTokenGuide()" in javascript
+    assert 'id="token-config-value"' in markup
 
 
 def test_project_source_labels_distinguish_git_local_and_remote():
@@ -3297,7 +3264,5 @@ def test_web_local_mcp_assistant_offers_generic_only():
     assert "选择客户端并完成本机 MCP 配置" not in markup
     assert "使用 HTTP 直连（url + Project 凭据包）" in markup
     # generic profile keeps the full onboarding flow wired
-    assert "renderIntegrationTabs()" in javascript
-    assert "integration-onboarding-prompt" in markup
-
-
+    assert "renderHttpTokenGuide()" in javascript
+    assert 'id="token-config-value"' in markup

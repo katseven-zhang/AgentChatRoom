@@ -132,7 +132,7 @@ def test_mcp_integration_uses_explicit_runtime_configuration(tmp_path):
     ]
     assert result["profiles"]["generic"]["format"] == "json"
     assert '"mcpServers"' in result["profiles"]["generic"]["config_text"]
-    assert "OpenCode" in result["profiles"]["generic"]["config_path_hint"]
+    assert "当前 Agent 客户端" in result["profiles"]["generic"]["config_path_hint"]
     assert '"mcpServers"' in result["profiles"]["generic"]["streamable_http_config_text"]
     assert "agentchatroom.mcp_bridge" in result["profiles"]["generic"][
         "remote_bridge_config_text"

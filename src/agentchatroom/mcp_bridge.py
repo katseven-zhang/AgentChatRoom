@@ -73,6 +73,7 @@ AUTO_IDEMPOTENCY_TOOL_NAMES = frozenset(
         "task_handoff",
         "task_handoff_acknowledge",
         "task_update",
+        "task_cancel",
         "task_intake_submit",
         "task_intake_acknowledge",
         "task_intake_reassign",

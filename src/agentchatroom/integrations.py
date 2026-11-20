@@ -121,7 +121,7 @@ MCP_CLIENT_PROFILES: dict[str, dict[str, Any]] = {
         "label": "通用（标准 MCP）",
         "vendor": "Standard MCP",
         "format": "json",
-        "config_path_hint": "适用于 OpenCode、Claude Code、Cursor 等其他支持标准 MCP 的客户端；配置文件位置请参考各客户端文档（多为 JSON mcpServers 格式）",
+        "config_path_hint": "当前 Agent 客户端的 MCP 设置（由 Agent 确认实际位置与格式）",
     },
 }
 
@@ -773,10 +773,9 @@ def build_mcp_integration(
 # and a secret never goes to the Room. Kept as constants so the onboarding
 # prompt and the issued-credential prompt cannot drift apart on them.
 SERVICE_UNAVAILABLE_LINE = (
-    "AgentChatRoom 服务由用户显式启动；未启动时调用会返回 service_unavailable，"
-    "此时停止并报告，不要自动启动服务或搜索 EXE。"
+    "使用用户已启动的 AgentChatRoom 服务；连接异常时按返回的 required_action 处理。"
 )
-SECRET_HANDLING_LINE = "不要把 Token 发布到 Room、日志或仓库；失败时停止并报告原因，不循环重试。"
+SECRET_HANDLING_LINE = "凭据保存到客户端 MCP 设置；完成后仅反馈连接结果。"
 
 
 def issued_http_config_text(
@@ -918,12 +917,11 @@ def build_issued_credential_prompt(
             "config_text": config_text,
             "prompt": "\n".join(
                 [
-                    "该客户端已配置过 agentchatroom HTTP MCP。请把本次签发的新 Project "
-                    "凭据增量合并进现有配置；不新建第二个 agentchatroom 连接器。",
+                    "请将本项目接入当前 Agent 客户端，更新现有 agentchatroom HTTP MCP 条目。",
                     "",
                     target_line,
                     "",
-                    "本次签发凭据（合并进 acrb.v1 凭据包，不要整体替换）：",
+                    "本次签发凭据：",
                     f"project_name_1={json.dumps(credential['name'], ensure_ascii=False)}",
                     f"project_token_1={json.dumps(credential['token'], ensure_ascii=False)}",
                     f"合并条目：{entry}",
@@ -931,10 +929,13 @@ def build_issued_credential_prompt(
                     linked_identity_line,
                     "",
                     f"1. 打开客户端现有 agentchatroom 条目（配置位置：{config_hint}），"
-                    "保留其 url、Authorization 凭据包与软件身份字段，把上面的 "
-                    f"{entry} 合并进 acrb.v1 凭据包后写回同一条目。",
+                    "保留原 URL、软件身份和其他项目凭据，按项目名称合并本次凭据后写回同一条目。"
+                    "凭据包格式为 acrb.v1. + base64url(UTF-8 紧凑 JSON "
+                    '{\"projects\":[{\"name\":\"项目名\",\"token\":\"acr.…\"}]}'
+                    ")，base64url 去掉末尾 =；Authorization 为 Bearer <完整凭据包>。"
+                    "按当前客户端实际语法保存 JSON 或 TOML 配置。",
                     reload_step,
-                    verify_step + "无法读取本地配置时停止并向用户报告。",
+                    verify_step,
                     "",
                     SERVICE_UNAVAILABLE_LINE,
                     SECRET_HANDLING_LINE,
@@ -957,11 +958,12 @@ def build_issued_credential_prompt(
             [
                 f"请完成 AgentChatRoom HTTP MCP 接入（{mode_label}）。{target_line}。",
                 "",
-                "Project 与 Token 对应关系（按名称保留，不得混用）：",
+                "Project 与 Token 对应关系：",
                 mapping,
                 "",
-                "1. 把下面的 MCP 配置写入客户端（服务器名固定 agentchatroom；"
-                "客户端格式不同时只转换语法，保留 URL、Authorization 与软件身份字段）：",
+                "1. 检查当前客户端的 MCP 设置，按实际格式（JSON、TOML 等）写入下面的通用连接参数。"
+                "服务器名为 agentchatroom，URL、Authorization 与软件身份字段保持所给值；"
+                "已有同名 HTTP 条目时保留其原软件身份和其他项目凭据，合并本次 Project 凭据。",
                 "",
                 config_text.rstrip(),
                 "",

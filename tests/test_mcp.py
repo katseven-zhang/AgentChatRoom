@@ -77,6 +77,7 @@ def test_mcp_exposes_standard_tool_set():
         "task_handoff",
         "task_handoff_acknowledge",
         "task_update",
+        "task_cancel",
         "lease_acquire",
         "lease_release",
         "work_report",

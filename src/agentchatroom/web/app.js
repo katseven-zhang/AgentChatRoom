@@ -7,9 +7,6 @@ const state = {
   issuedPromptRequest: 0,
   pendingHttpSetup: null,
   issuedHttpSetup: null,
-  integrationLocalPlan: null,
-  integrationLocalApplyResult: null,
-  integrationLocalRequest: 0,
   authRequired: false,
   authenticated: false,
   projects: [],
@@ -86,16 +83,8 @@ const elements = Object.fromEntries(
     "remote-status", "remote-pending", "remote-clients", "refresh-remote-button",
     "archive-dialog", "archive-form", "archive-project-name", "permanent-delete-input",
     "remove-project-hint", "remove-project-submit",
-    "integration-dialog", "integration-data-dir", "integration-log-path",
-    "integration-config-path", "integration-config-code", "integration-join-code", "integration-cli-code",
-    "integration-project-rules-path", "integration-project-rules-code", "integration-onboarding-prompt", "toast-region",
-    "integration-local-assistant", "integration-local-state", "integration-local-mode",
-    "integration-local-path", "integration-local-message", "integration-local-changes",
-    "integration-local-reload", "integration-local-facts", "integration-local-backup",
-    "integration-local-refresh", "integration-local-apply",
-    "integration-transport-tabs", "integration-http-token-guide", "integration-open-token-button",
-    "integration-client-profile", "integration-client-profile-hint",
-    "integration-transport-hint",
+    "integration-dialog", "toast-region",
+    "integration-http-token-guide", "integration-open-token-button",
     "integration-http-action-title", "integration-http-action-description", "integration-http-action-steps",
     "integration-target-project",
     "member-list", "refresh-audit-button", "audit-event-filter",
@@ -112,7 +101,7 @@ const elements = Object.fromEntries(
     "token-extend-current", "token-extend-days", "token-extend-submit",
     "token-secret-dialog", "token-secret-section", "token-secret-value", "token-secret-close", "token-secret-copy",
     "token-secret-context", "token-secret-title",
-    "token-config-section", "token-config-value", "token-config-path", "token-config-projects", "token-config-format",
+    "token-config-section", "token-config-value", "token-config-path", "token-config-projects",
     "token-config-heading", "token-config-copy", "token-config-hint",
   ].map((id) => [id, document.getElementById(id)])
 );
@@ -2020,14 +2009,14 @@ function memberStatusClass(status) {
 }
 
 function renderTokenMemberOptions(selected = "") {
-  const activeMembers = state.members.filter((member) => member.status === "active");
+  const activeMembers = (state.onboardingMembers || state.members).filter((member) => member.status === "active");
   const selectedMissing = Boolean(selected) && !activeMembers.some((member) => member.id === selected);
   elements["token-member"].innerHTML = [
     '<option value="">不关联；首次连接时按下面填写的显示名称自动创建成员</option>',
     ...(selectedMissing
       ? [`<option value="${escapeHtml(selected)}">先前选择的成员已不在有效列表中，请重新选择</option>`]
       : []),
-    ...activeMembers.map((member) => `<option value="${escapeHtml(member.id)}">${escapeHtml(member.name)} · ${escapeHtml(member.member_key)}</option>`),
+    ...activeMembers.map((member) => `<option value="${escapeHtml(member.id)}">${escapeHtml(member.name)} · ${escapeHtml(member.member_key)}${member.in_project === false ? " · 历史接入" : ""}</option>`),
   ].join("");
   if (selectedMissing || activeMembers.some((member) => member.id === selected)) {
     elements["token-member"].value = selected;
@@ -2813,8 +2802,25 @@ elements["logout-button"].addEventListener("click", async () => {
     showLoginDialog();
   }
 });
-elements["create-token-button"].addEventListener("click", () => {
-  state.pendingHttpSetup = null;
+async function openTokenDialog(setup = null) {
+  if (!state.projectId) return;
+  const anchor = requestAnchor();
+  const projectId = anchor.projectId;
+  const [integration, onboarding] = await Promise.all([
+    api(`/api/v1/projects/${projectId}/integrations/mcp`),
+    api(`/api/v1/projects/${projectId}/onboarding-members`),
+  ]);
+  if (!withinRequestScope(anchor)) return;
+  if (integration.transports?.streamable_http?.enabled === false) {
+    throw new Error("HTTP MCP 尚未启用，请先在服务配置中开启后再接入 Agent。");
+  }
+  state.onboardingMembers = onboarding.members;
+  state.pendingHttpSetup = setup || {
+    projectId, projectName: state.snapshot.project.name,
+    projectPath: state.snapshot.project.root_path,
+    profile: integration.profiles.generic, profiles: integration.profiles,
+    format: "generic", mode: "first_setup",
+  };
   const permissions = state.config?.domain?.agent_permissions || [];
   const defaults = new Set(permissions.filter((permission) => permission !== "audit:read"));
   elements["token-permissions"].innerHTML = permissions.map((permission) => `
@@ -2829,9 +2835,12 @@ elements["create-token-button"].addEventListener("click", () => {
   elements["token-dialog-title"].textContent = "签发 Token";
   elements["token-submit-button"].textContent = "签发";
   renderTokenMemberOptions();
+  syncTokenAgentNameVisibility();
   elements["token-days"].value = "365";
   elements["token-dialog"].showModal();
-});
+  return true;
+}
+elements["create-token-button"].addEventListener("click", () => openTokenDialog().catch(handleError));
 elements["token-member"].addEventListener("change", () => syncTokenAgentNameVisibility());
 elements["refresh-audit-button"].addEventListener("click", () => refreshManagement().catch(handleError));
 elements["audit-event-filter"].addEventListener("change", () => refreshManagement().catch(handleError));
@@ -2957,6 +2966,7 @@ elements["login-dialog"].addEventListener("cancel", (event) => {
 });
 
 elements["token-secret-dialog"].addEventListener("close", () => {
+  state.issuedPromptRequest += 1;
   state.issuedHttpSetup = null;
   elements["token-secret-section"].hidden = false;
   elements["token-secret-copy"].hidden = false;
@@ -2974,7 +2984,7 @@ elements["token-dialog"].addEventListener("close", () => {
   setTokenFormError("");
 });
 
-elements["token-config-format"].addEventListener("change", () => {
+document.getElementById("token-config-retry").addEventListener("click", () => {
   renderIssuedHttpConfig();
 });
 
@@ -2984,53 +2994,10 @@ document.querySelectorAll(".dialog-close").forEach((button) => {
 
 document.getElementById("integration-onboarding-mode").addEventListener("change", (event) => {
   state.integrationOnboardingMode = event.target.value;
-  if (state.integrationOnboardingMode === "migrate_http") {
-    state.integrationTransport = "http";
-    document.querySelectorAll("[data-integration-transport]").forEach((item) => {
-      item.classList.toggle("is-active", item.dataset.integrationTransport === "http");
-    });
-    renderIntegrationConfig();
-  }
-  state.integrationLocalRequest += 1;
-  state.integrationLocalPlan = null;
-  renderOnboardingPrompt();
   renderHttpTokenGuide();
-  renderLocalMcpPlan();
-  if (state.integrationOnboardingMode === "first_setup") void refreshLocalMcpPlan();
 });
 
-elements["integration-client-profile"].addEventListener("change", (event) => {
-  if (!state.integration?.profiles?.[event.target.value]) return;
-  state.integrationFormat = event.target.value;
-  // A profile switch invalidates any detection result: the plan is per profile.
-  state.integrationLocalRequest += 1;
-  state.integrationLocalPlan = null;
-  state.integrationLocalApplyResult = null;
-  renderIntegrationTabs();
-  renderIntegrationConfig();
-  renderOnboardingPrompt();
-  renderHttpTokenGuide();
-  renderLocalMcpPlan();
-  if (state.integrationTransport === "local") void refreshLocalMcpPlan();
-});
-
-elements["integration-transport-tabs"].addEventListener("click", (event) => {
-  const button = event.target.closest("[data-integration-transport]");
-  if (!button || button.hidden) return;
-  state.integrationTransport = button.dataset.integrationTransport;
-  document.querySelectorAll("[data-integration-transport]").forEach((item) => {
-    item.classList.toggle("is-active", item === button);
-  });
-  renderIntegrationTransportHint();
-  renderIntegrationConfig();
-  renderOnboardingPrompt();
-  state.integrationLocalPlan = null;
-  state.integrationLocalApplyResult = null;
-  renderLocalMcpPlan();
-  if (state.integrationTransport === "local") void refreshLocalMcpPlan();
-});
-
-elements["integration-open-token-button"].addEventListener("click", () => {
+elements["integration-open-token-button"].addEventListener("click", async () => {
   const profile = state.integration?.profiles?.[state.integrationFormat];
   if (!profile) return;
   const mode = state.integrationOnboardingMode;
@@ -3044,8 +3011,12 @@ elements["integration-open-token-button"].addEventListener("click", () => {
     return;
   }
   elements["integration-dialog"].close();
-  elements["create-token-button"].click();
-  state.pendingHttpSetup = setup;
+  try {
+    if (!await openTokenDialog(setup)) return;
+  } catch (error) {
+    handleError(error);
+    return;
+  }
   const isAddProject = mode === "add_project";
   elements["token-agent-name"].value = concreteIdentityValue(profile.software_name);
   elements["token-dialog-context"].textContent = isAddProject
@@ -3055,18 +3026,7 @@ elements["integration-open-token-button"].addEventListener("click", () => {
     ? (projectName ? `签发「${projectName}」Token 并生成增量提示词` : "签发本项目 Token 并生成增量提示词")
     : "签发首次 HTTP 凭据";
   elements["token-submit-button"].textContent = isAddProject ? "签发并生成增量提示词" : "签发并生成接入提示词";
-  const member = state.members.find((item) => item.active !== false
-    && item.metadata?.software_key === profile.software_key);
-  if (member) elements["token-member"].value = member.id;
   syncTokenAgentNameVisibility();
-});
-
-elements["integration-local-refresh"].addEventListener("click", () => {
-  void refreshLocalMcpPlan(true);
-});
-
-elements["integration-local-apply"].addEventListener("click", () => {
-  void applyLocalMcpPlan();
 });
 
 document.querySelectorAll("[data-copy-target]").forEach((button) => {
@@ -3778,7 +3738,7 @@ elements["token-form"].addEventListener("submit", async (event) => {
     projectCredentialName = String(setup.projectName || "").trim();
   }
   const memberId = elements["token-member"].value;
-  const member = state.members.find((item) => item.id === memberId);
+  const member = (state.onboardingMembers || state.members).find((item) => item.id === memberId);
   if (memberId && (!member || member.status !== "active")) {
     setTokenFormError("所选成员已不在有效列表中。请改选有效成员，或改为不关联并填写 Agent 显示名称。不会签发不关联凭据。");
     releaseTokenSubmit();
@@ -3818,13 +3778,13 @@ elements["token-form"].addEventListener("submit", async (event) => {
         return;
       }
       const typedName = elements["token-agent-name"].value.trim().toLocaleLowerCase();
-      const nameOwner = state.members.find((item) => item.active !== false
+      const nameOwner = (state.onboardingMembers || state.members).find((item) => item.active !== false
         && String(item.name || "").trim().toLocaleLowerCase() === typedName
         && item.metadata?.software_key !== softwareIdentity.softwareKey);
       if (nameOwner) {
         // 同名但软件身份不同：拦截并引导合并，避免再造一个同名成员（#139）。
         setTokenFormError(
-          `项目中已有同名成员「${nameOwner.name}」（软件身份 ${nameOwner.metadata?.software_key || "未知"}）。请在成员下拉中选择该项以沿用现有身份合并接入，或为本次接入换一个显示名称。`,
+          `ChatRoom 已有同名 Agent「${nameOwner.name}」（软件身份 ${nameOwner.metadata?.software_key || "未知"}）。请关联该历史 Agent，或为本次接入换一个显示名称。`,
         );
         releaseTokenSubmit();
         return;
@@ -3843,7 +3803,7 @@ elements["token-form"].addEventListener("submit", async (event) => {
       method: "POST",
       body: JSON.stringify({
         name: deriveTokenCredentialName(member),
-        member_id: memberId || null,
+        ...(member?.in_project === false ? {source_member_id: memberId} : {member_id: memberId || null}),
         permissions,
         expires_in_seconds: Number(elements["token-days"].value) * 24 * 60 * 60,
       }),
@@ -3947,9 +3907,6 @@ function showIssuedHttpResult(setup) {
   elements["token-secret-section"].hidden = true;
   elements["token-secret-copy"].hidden = true;
   elements["token-secret-value"].textContent = "";
-  elements["token-config-format"].innerHTML = Object.entries(setup.profiles).map(([id, profile]) =>
-    `<option value="${escapeHtml(id)}">${escapeHtml(profile.label || id)}</option>`).join("");
-  elements["token-config-format"].value = setup.format;
   elements["token-config-section"].hidden = false;
   renderIssuedHttpConfig();
   if (!elements["token-secret-dialog"].open) elements["token-secret-dialog"].showModal();
@@ -3961,7 +3918,7 @@ function showIssuedHttpResult(setup) {
 // 一份，且把凭据槽描述成"替换为显示名称"。
 async function renderIssuedHttpConfig() {
   const setup = state.issuedHttpSetup;
-  const profileId = elements["token-config-format"].value;
+  const profileId = "generic";
   const profile = setup?.profiles?.[profileId];
   if (!profile) return;
   if (setup.mode === "reconnect") {
@@ -4005,6 +3962,7 @@ async function loadIssuedServerPrompt(setup, profileId, mode) {
   const projectId = setup?.projectId || state.projectId;
   const requestId = ++state.issuedPromptRequest;
   elements["token-config-copy"].disabled = true;
+  document.getElementById("token-config-retry").hidden = true;
   try {
     const identity = normalizedSoftwareIdentity(setup.softwareIdentity);
     const result = await api(`/api/v1/projects/${projectId}/integrations/mcp/issued-prompt`, {
@@ -4023,7 +3981,7 @@ async function loadIssuedServerPrompt(setup, profileId, mode) {
       }),
     });
     if (requestId !== state.issuedPromptRequest) return;
-    if (elements["token-config-format"].value !== profileId) return;
+    if (state.issuedHttpSetup !== setup) return;
     elements["token-config-value"].textContent = result.prompt;
     elements["token-config-copy"].disabled = false;
     elements["token-secret-section"].hidden = true;
@@ -4032,7 +3990,8 @@ async function loadIssuedServerPrompt(setup, profileId, mode) {
   } catch (error) {
     if (requestId !== state.issuedPromptRequest) return;
     elements["token-config-value"].textContent =
-      "Token 已签发，但接入提示词生成失败。可切换客户端重新生成；不要重复签发。";
+      "Token 已签发，提示词生成失败。点击「重新生成提示词」重试即可。";
+    document.getElementById("token-config-retry").hidden = false;
     elements["token-secret-value"].textContent = setup.projectCredentials[0]?.token || "";
     elements["token-secret-section"].hidden = false;
     elements["token-secret-copy"].hidden = false;
@@ -4662,316 +4621,17 @@ async function downloadProjectExport() {
   showToast("审计数据已导出 (JSON)");
 }
 
-// 目标客户端选择器。profile 列表来自服务端发布的 integrations.profiles，
-// 顺序即发布顺序；带 local_config 的客户端才有本机配置助手。
-function renderIntegrationProfileOptions() {
-  const select = elements["integration-client-profile"];
-  if (!select || !state.integration?.profiles) return;
-  const profiles = state.integration.profiles;
-  if (!Object.keys(profiles).includes(state.integrationFormat)) {
-    state.integrationFormat = "generic";
-  }
-  const signature = Object.keys(profiles).join("|");
-  if (select.dataset.profileSignature !== signature) {
-    select.dataset.profileSignature = signature;
-    select.innerHTML = Object.entries(profiles).map(([profileId, profile]) => {
-      const managed = profile.local_config ? "（支持本机配置助手）" : "";
-      return `<option value="${escapeHtml(profileId)}">${escapeHtml(profile.label || profileId)}${escapeHtml(managed)}</option>`;
-    }).join("");
-  }
-  select.value = state.integrationFormat;
-  const profile = profiles[state.integrationFormat] || {};
-  const hint = elements["integration-client-profile-hint"];
-  if (hint) {
-    hint.textContent = profile.local_config
-      ? `${profile.config_path_hint || ""}该客户端支持由服务端检测并写入本机配置。`.trim()
-      : `${profile.config_path_hint || ""}该客户端没有可托管的本机配置文件路径，本机 stdio 需手动写入。`.trim();
-  }
-}
-
-function renderIntegrationTabs() {
-  renderIntegrationProfileOptions();
-  const transports = state.integration?.transports || {};
-  // 传输方式的可用性由服务端发布，冻结 EXE 也据此隐藏用不了的入口。
-  const available = [
-    ["http", transports.streamable_http?.enabled !== false],
-    ["local", true],
-    ["remote", transports.remote_stdio_bridge?.enabled !== false],
-  ].filter(([, enabled]) => enabled).map(([transport]) => transport);
-  document.querySelectorAll("[data-integration-transport]").forEach((item) => {
-    item.hidden = !available.includes(item.dataset.integrationTransport);
-  });
-  if (!available.includes(state.integrationTransport)) {
-    state.integrationTransport = available[0] || "http";
-  }
-  document.querySelectorAll("[data-integration-transport]").forEach((item) => {
-    item.classList.toggle("is-active", item.dataset.integrationTransport === state.integrationTransport);
-  });
-  renderIntegrationTransportHint();
-}
-
-function renderIntegrationTransportHint() {
-  const hint = elements["integration-transport-hint"];
-  if (!hint) return;
-  const profile = state.integration?.profiles?.[state.integrationFormat] || {};
-  const text = {
-    http: "HTTP 直连是主路径：共用一个服务，不为每条连接拉起适配器进程。",
-    local: profile.local_config
-      ? "本机 stdio 由本进程拉起适配器；该客户端的配置文件可由服务端检测、备份后写入。"
-      : "本机 stdio 由本进程拉起适配器；该客户端没有可托管的配置路径，需按下方配置手动写入。",
-    remote: "远程 Bridge 在 Agent 计算机上把本地 stdio 转发到中心，只适合客户端只能拉起本地进程的场景。",
-  };
-  hint.textContent = text[state.integrationTransport] || text.http;
-}
-
-function localMcpAssistantSupported() {
-  const profile = state.integration?.profiles?.[state.integrationFormat];
-  return state.integrationOnboardingMode === "first_setup"
-    && state.integrationTransport === "local" && Boolean(profile?.local_config);
-}
-
-function localMcpIdentity() {
-  const profile = state.integration?.profiles?.[state.integrationFormat] || {};
-  const softwareKey = profile.software_key || "";
-  const softwareClient = profile.software_client || "";
-  return (state.snapshot?.agent_identities || []).find((agent) => (
-    (softwareKey && agent.software_key === softwareKey)
-    || (softwareClient && agent.client === softwareClient)
-    || (profile.label && agent.name === profile.label)
-  )) || null;
-}
-
-function localMcpPresence() {
-  return localMcpIdentity()?.connection_status === "connected";
-}
-
-function renderLocalMcpFacts() {
-  const plan = state.integrationLocalPlan;
-  const identity = localMcpIdentity();
-  const softwareConfigured = plan?.state === "current";
-  const processConnected = identity?.connection_status === "connected";
-  const roomSession = Number(identity?.active_session_count || 0) > 0;
-  const projectName = state.integration?.project?.name || "";
-  const facts = [
-    {
-      label: "工作区绑定",
-      value: projectName ? `针对 ${projectName}` : "针对当前项目",
-      state: projectName ? "ready" : "pending",
-      note: "配置只针对当前工作区生成，不能跨工作区复用",
-    },
-    {
-      label: "软件配置",
-      value: !plan ? "正在检测" : softwareConfigured ? "已配置" : "未就绪",
-      state: !plan ? "loading" : softwareConfigured ? "ready" : "pending",
-      note: softwareConfigured
-        ? "配置存在不代表客户端当前已经连接"
-        : "配置助手只负责首次安装或明确缺失配置",
-    },
-    {
-      label: "进程连接",
-      value: processConnected ? "MCP Presence 已连接" : "当前 Room 尚未连接",
-      state: processConnected ? "ready" : "pending",
-      note: "Presence 不是当前模型对话同步",
-    },
-    {
-      label: "Room Session",
-      value: roomSession ? "已有活动 Session" : "无活动 Session",
-      state: roomSession ? "ready" : "pending",
-      note: "自动上线不能代替新对话的 room_bootstrap",
-    },
-    {
-      label: "当前对话同步",
-      value: "浏览器无法观察",
-      state: "unknown",
-      note: "新对话请调用一次 room_bootstrap",
-    },
-  ];
-  elements["integration-local-facts"].innerHTML = facts.map((fact) => `
-    <div class="local-mcp-fact" data-state="${escapeHtml(fact.state)}">
-      <dt>${escapeHtml(fact.label)}</dt>
-      <dd><strong>${escapeHtml(fact.value)}</strong><span>${escapeHtml(fact.note)}</span></dd>
-    </div>`).join("");
-}
-
-function renderLocalMcpPlan() {
-  const section = elements["integration-local-assistant"];
-  const supported = localMcpAssistantSupported();
-  section.hidden = !supported;
-  if (!supported) return;
-
-  const profile = state.integration.profiles[state.integrationFormat];
-  const plan = state.integrationLocalPlan;
-  renderLocalMcpFacts();
-  elements["integration-local-backup"].textContent = state.integrationLocalApplyResult?.backup_path
-    ? `本次备份：${state.integrationLocalApplyResult.backup_path}`
-    : "";
-  elements["integration-local-refresh"].disabled = !plan;
-  elements["integration-local-apply"].disabled = true;
-
-  if (!plan) {
-    elements["integration-local-state"].textContent = "正在检测";
-    elements["integration-local-state"].dataset.state = "loading";
-    elements["integration-local-mode"].textContent = "读取客户端现有 MCP 配置";
-    elements["integration-local-path"].textContent = profile.config_path_hint || "";
-    elements["integration-local-message"].textContent = "只检测，不会在打开页面时自动写入。";
-    elements["integration-local-changes"].textContent = "";
-    elements["integration-local-reload"].textContent = "";
-    return;
-  }
-
-  const stateLabels = {
-    current: "配置已是最新",
-    unconfigured: "可以添加配置",
-    outdated: "可以更新配置",
-    missing: "未发现配置文件",
-    invalid: "配置文件 JSON 无效",
-    unreadable: "配置文件不可读取",
-    unwritable: "配置文件不可写",
-    unavailable: "当前部署不可代写",
-  };
-  const modeLabels = {
-    managed_write: "一键配置",
-    assisted: "辅助配置",
-    manual: "手动配置",
-  };
-  const messages = {
-    current: "agentchatroom 配置内容已匹配。配置存在不代表客户端当前已经连接。",
-    unconfigured: "检测到有效配置文件，可在确认后只新增 agentchatroom Server。",
-    outdated: "检测到旧的 agentchatroom 配置，可在确认后只更新这一项。",
-    missing: "没有找到经过验证且实际存在的配置文件，请在客户端 MCP 界面手动添加。",
-    invalid: "现有文件不是有效 JSON，为避免破坏客户端配置，已停止自动处理。",
-    unreadable: "服务无法读取该文件，请检查权限后重试或在客户端内手动配置。",
-    unwritable: "服务不会自动提权，请在客户端内手动配置或修复文件权限。",
-    unavailable: "LAN/服务器部署不能修改 Agent 电脑上的配置，请复制下方配置手动添加。",
-  };
-  elements["integration-local-state"].textContent = stateLabels[plan.state] || plan.state;
-  elements["integration-local-state"].dataset.state = plan.state;
-  elements["integration-local-mode"].textContent = `${modeLabels[plan.mode] || plan.mode}${plan.detected_profile ? ` · ${plan.detected_profile}` : ""}`;
-  elements["integration-local-path"].textContent = plan.config_path
-    || plan.candidate_paths?.[0]
-    || profile.config_path_hint
-    || "未检测到配置路径";
-  elements["integration-local-message"].textContent = messages[plan.state] || plan.message;
-  elements["integration-local-changes"].textContent = plan.changed_fields?.length
-    ? `将变更：${plan.changed_fields.join("、")}`
-    : "不会改动其他 MCP Server。";
-  elements["integration-local-reload"].textContent = plan.reload_instruction || "";
-  elements["integration-local-refresh"].disabled = false;
-  elements["integration-local-apply"].disabled = !plan.managed_apply_available;
-}
-
-async function refreshLocalMcpPlan(announce = false) {
-  if (!state.snapshot || !localMcpAssistantSupported()) {
-    state.integrationLocalPlan = null;
-    renderLocalMcpPlan();
-    return;
-  }
-  const projectId = state.snapshot.project.id;
-  const profileId = state.integrationFormat;
-  const requestId = ++state.integrationLocalRequest;
-  state.integrationLocalPlan = null;
-  renderLocalMcpPlan();
-  try {
-    const plan = await api(`/api/v1/projects/${projectId}/integrations/mcp/local/${encodeURIComponent(profileId)}/plan`);
-    if (requestId !== state.integrationLocalRequest || profileId !== state.integrationFormat || state.integrationTransport !== "local") return;
-    state.integrationLocalPlan = plan;
-    renderLocalMcpPlan();
-    if (announce) showToast("已重新检测客户端 MCP 配置");
-  } catch (error) {
-    if (requestId !== state.integrationLocalRequest) return;
-    elements["integration-local-state"].textContent = "检测失败";
-    elements["integration-local-state"].dataset.state = "invalid";
-    elements["integration-local-message"].textContent = "未修改任何客户端配置；可重新检测或使用下方手动配置。";
-    elements["integration-local-refresh"].disabled = false;
-    handleError(error);
-  }
-}
-
-async function applyLocalMcpPlan() {
-  if (!localMcpAssistantSupported()) return;
-  const plan = state.integrationLocalPlan;
-  if (!state.snapshot || !plan?.managed_apply_available) return;
-  const confirmed = window.confirm(
-    `将先备份 ${plan.config_path}，然后只新增或更新 mcpServers.agentchatroom。是否继续？`
-  );
-  if (!confirmed) return;
-  const button = elements["integration-local-apply"];
-  button.disabled = true;
-  button.textContent = "正在应用...";
-  try {
-    const projectId = state.snapshot.project.id;
-    const profileId = state.integrationFormat;
-    const result = await api(
-      `/api/v1/projects/${projectId}/integrations/mcp/local/${encodeURIComponent(profileId)}/apply`,
-      {
-        method: "POST",
-        body: JSON.stringify({ expected_current_sha256: plan.current_sha256 }),
-      }
-    );
-    state.integrationLocalApplyResult = result;
-    state.integrationLocalPlan = result.plan;
-    renderLocalMcpPlan();
-    showToast("配置已备份并写入；请重启或新开会话，等待当前 Room 显示已连接");
-  } catch (error) {
-    handleError(error);
-    await refreshLocalMcpPlan();
-  } finally {
-    button.textContent = "应用配置";
-    button.disabled = !localMcpAssistantSupported() || !state.integrationLocalPlan?.managed_apply_available;
-  }
-}
-
 async function openIntegrationDialog() {
   if (!state.snapshot) return;
+  const anchor = requestAnchor();
   const project = state.snapshot.project;
-  state.integration = await api(`/api/v1/projects/${project.id}/integrations/mcp`);
+  const integration = await api(`/api/v1/projects/${project.id}/integrations/mcp`);
+  if (!withinRequestScope(anchor)) return;
+  state.integration = integration;
   state.integrationTransport = "http";
-  elements["integration-data-dir"].textContent = state.integration.runtime.data_dir;
-  elements["integration-log-path"].textContent = state.integration.runtime.log_path;
-  elements["integration-cli-code"].textContent = [
-    "agentchatroom",
-    "--url", JSON.stringify(window.location.origin),
-    "room-join", JSON.stringify(project.id),
-    "--software-key", "SOFTWARE_CODE",
-    "--name", "SOFTWARE_NAME",
-    "--client", "SOFTWARE_CLIENT",
-    "--model", "MODEL_CODE_OR_UNKNOWN",
-  ].join(" ");
-  renderIntegrationTabs();
-  document.querySelectorAll("[data-integration-transport]").forEach((item) => {
-    item.classList.toggle("is-active", item.dataset.integrationTransport === state.integrationTransport);
-  });
-  renderOnboardingPrompt();
-  renderIntegrationConfig();
-  renderIntegrationJoin();
-  renderProjectInstructions();
-  state.integrationLocalPlan = null;
-  state.integrationLocalApplyResult = null;
-  renderLocalMcpPlan();
+  state.integrationFormat = "generic";
+  renderHttpTokenGuide();
   elements["integration-dialog"].showModal();
-  void refreshLocalMcpPlan();
-}
-
-function integrationTransportKey() {
-  if (state.integrationTransport === "http") return "http";
-  if (state.integrationTransport === "remote") return "remote";
-  return "local";
-}
-
-function integrationTransportLabel() {
-  if (state.integrationTransport === "http") return "HTTP 直连";
-  if (state.integrationTransport === "remote") return "远程 Bridge";
-  return "本机 stdio";
-}
-
-function renderOnboardingPrompt() {
-  if (!state.integration) return;
-  const profile = state.integration.profiles?.[state.integrationFormat];
-  const mode = state.integrationOnboardingMode;
-  const transport = integrationTransportKey();
-  elements["integration-onboarding-prompt"].textContent = profile?.onboarding_modes?.[mode]?.[transport]
-    || (mode === "first_setup" ? profile?.onboarding_prompts?.[transport] || (transport === "local" ? state.integration.onboarding_prompt : "") : "")
-    || "当前场景的接入指令尚未生成，请更新服务后重新打开。不要套用首次配置指令。";
 }
 
 function renderHttpTokenGuide() {
@@ -4996,62 +4656,18 @@ function renderHttpTokenGuide() {
     ? "签发本项目 Token 并生成增量提示词"
     : "签发并生成首次接入提示词";
   elements["integration-http-action-description"].textContent = addProject
-    ? "无需粘贴现有配置。签发当前 Project Token，生成一段交给已配置 Agent 的增量提示词：由 Agent 读取客户端本地现有配置，保留原有 Project 凭据，仅合并本项目。"
-    : "签发当前 Project 的 Token，生成一份包含可读 Project↔Token 映射、真实 MCP 配置和首次接入指令的完整提示词。";
+    ? "签发本项目 Token，由 Agent 合并到客户端现有配置。"
+    : "签发本项目 Token，生成包含 Project↔Token 映射与连接参数的完整提示词。";
   elements["integration-open-token-button"].textContent = addProject
     ? "签发并生成增量提示词"
     : "签发并生成接入提示词";
   elements["integration-http-action-steps"].innerHTML = addProject ? `
-      <li>只需确认客户端、Token 名称、有效期、可选成员与权限，不需要粘贴任何现有配置。</li>
-      <li>签发后生成一段增量提示词：Agent 自行检查客户端本地的 <code>agentchatroom</code> HTTP 配置，保留原有 URL、软件身份和旧 Project 凭据，仅合并新凭据并写回同一条目。</li>
-      <li>若 Agent 无法读取本地配置，改用签发弹窗底部「高级 · 故障恢复」手动粘贴合并。</li>` : `
-      <li>新数据库可保持“不关联”；首次连接成功时自动创建该软件成员。只有需要沿用已有身份时才关联旧成员。</li>
-      <li>签发结果只生成一个可复制区：Project↔Token 明文映射、含凭据包的 MCP 配置和首次接入指令都在其中。</li>
-      <li>把整段内容交给 Agent；Agent 按客户端格式写入名为 <code>agentchatroom</code> 的 MCP，并调用指定 Project 的 <code>room_bootstrap</code>。</li>`;
-}
-
-function renderIntegrationConfig() {
-  if (!state.integration) return;
-  const profile = state.integration.profiles?.[state.integrationFormat];
-  const transport = integrationTransportKey();
-  const configText = transport === "http"
-    ? (profile?.streamable_http_config_text || state.integration.streamable_http_json_text)
-    : transport === "remote"
-      ? (profile?.remote_bridge_config_text || state.integration.remote_bridge_config_text)
-      : (profile?.local_config_text || state.integration.generic_json_text);
-  elements["integration-config-code"].textContent = configText || "";
-  if (elements["integration-config-path"]) {
-    const target = profile?.config_path_hint
-      ? `建议配置文件：${profile.config_path_hint}`
-      : "标准 MCP 配置片段";
-    elements["integration-config-path"].textContent = `${target} · ${integrationTransportLabel()}`;
-  }
-  renderHttpTokenGuide();
-}
-
-function renderProjectInstructions() {
-  if (!state.integration) return;
-  const profile = state.integration.profiles?.[state.integrationFormat];
-  const pathHint = profile?.project_instruction_path_hint;
-  elements["integration-project-rules-path"].textContent = pathHint
-    ? `项目文件：${pathHint}；全局 SOUL 只保留通用判断原则`
-    : "放入该客户端实际读取的项目级指令或记忆文件";
-  elements["integration-project-rules-code"].textContent = profile?.project_instructions_text
-    || state.integration.project_instructions_text
-    || "当前项目尚未生成协作规则。";
-}
-
-function renderIntegrationJoin() {
-  if (!state.integration || !state.snapshot) return;
-  const project = state.snapshot.project;
-  const payload = {
-    project_path: project.root_path,
-    model: "<actual model or unknown>",
-    role: "executor",
-    branch: "<git branch>",
-    worktree: project.root_path,
-  };
-  elements["integration-join-code"].textContent = JSON.stringify(payload, null, 2);
+      <li>确认要关联的历史 Agent、有效期与权限。</li>
+      <li>复制完整增量提示词，交给已配置过的 Agent。</li>
+      <li>复制提示词交给 Agent，合并后重载 MCP 并核对目标项目。</li>` : `
+      <li>首次接入填写 Agent 名称；已有 Agent 可直接关联历史身份。</li>
+      <li>签发后复制完整提示词，交给 Agent 完成配置。</li>
+      <li>Agent 重载 MCP，调用 <code>room_bootstrap</code> 核对目标项目。</li>`;
 }
 
 async function copyText(value) {

@@ -4037,12 +4037,53 @@ class AgentChatRoomService:
             management_authorized=management_authorized,
         )
 
+    def list_onboarding_members(self, project_id: str) -> list[dict[str, Any]]:
+        """Management roster of reusable software identities on this server."""
+        with self.database.connect() as connection:
+            self._require_project(connection, project_id)
+            rows = connection.execute(
+                """SELECT * FROM project_members
+                   WHERE status = 'active' AND kind = 'software_agent'
+                   ORDER BY updated_at DESC, id"""
+            ).fetchall()
+            # Prefer the target Project's row; its status is authoritative.
+            local = {
+                row["member_key"]: row
+                for row in connection.execute(
+                    "SELECT * FROM project_members WHERE project_id = ?", (project_id,)
+                ).fetchall()
+            }
+            identities: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                row = local.get(row["member_key"], row)
+                metadata = json_load(row["metadata_json"], {})
+                key = str(metadata.get("software_key") or "")
+                if (
+                    row["status"] != "active"
+                    or not metadata.get("managed_identity")
+                    or not key
+                    or not metadata.get("client")
+                ):
+                    continue
+                identities.setdefault(key, {
+                    "schema_version": PROJECT_MEMBER_SCHEMA_VERSION,
+                    "id": row["id"], "name": row["name"],
+                    "member_key": row["member_key"], "status": row["status"],
+                    "metadata": {
+                        "managed_identity": True, "software_key": key,
+                        "client": metadata["client"],
+                    },
+                    "in_project": row["project_id"] == project_id,
+                })
+            return sorted(identities.values(), key=lambda item: (item["name"].casefold(), item["member_key"]))
+
     def issue_agent_token(
         self,
         project_id: str,
         *,
         name: str,
         member_id: str | None = None,
+        source_member_id: str | None = None,
         permissions: list[str] | None = None,
         expires_in_seconds: int | None = None,
     ) -> dict[str, Any]:
@@ -4093,6 +4134,29 @@ class AgentChatRoomService:
         )
         with self.database.connect(write=True) as connection:
             self._require_project(connection, project_id)
+            if source_member_id:
+                if member_id:
+                    raise DomainError("invalid_agent_token", "Choose one member source")
+                source = connection.execute(
+                    "SELECT * FROM project_members WHERE id = ?", (source_member_id,)
+                ).fetchone()
+                metadata = json_load(source["metadata_json"], {}) if source else {}
+                if (
+                    source is None or source["status"] != "active"
+                    or source["kind"] != "software_agent"
+                    or not metadata.get("managed_identity")
+                    or not metadata.get("software_key") or not metadata.get("client")
+                ):
+                    raise DomainError("software_identity_inactive", "Select an active software identity", status_code=409)
+                linked, created = self._ensure_software_member(
+                    connection, project_id, software_key=metadata["software_key"],
+                    name=source["name"], client=metadata["client"],
+                )
+                member_id = linked["id"]
+                if created:
+                    self._emit(connection, project_id, "member.created", payload={
+                        "member": self._member_dict(linked), "source": "onboarding",
+                    })
             if member_id:
                 member = self._require_member(connection, project_id, member_id)
                 if member["status"] != "active":
@@ -7516,6 +7580,8 @@ Attach a workspace to a host, creating the host row if it is new.
         project_id: str,
         task_id: str,
         actor_session_id: str | None,
+        *,
+        all_task_leases: bool = False,
     ) -> dict[str, Any]:
         """Release active leases and cancel pending assignments/handoffs when
         a task is cancelled. Runs inside an open write transaction so the
@@ -7528,7 +7594,7 @@ Attach a workspace to a host, creating the host row if it is new.
         # carries no actor Session and keeps the documented whole-task sweep.
         actor_clause = ""
         lease_params: tuple[Any, ...] = (project_id, task_id)
-        if actor_session_id:
+        if actor_session_id and not all_task_leases:
             actor_clause = " AND session_id = ?"
             lease_params = (project_id, task_id, actor_session_id)
         active_leases = connection.execute(
@@ -8791,6 +8857,38 @@ Attach a workspace to a host, creating the host row if it is new.
                 "cursor": event_id,
             }
 
+    @idempotent_write("task.cancel")
+    def cancel_task(
+        self, project_id: str, task_id: str, *,
+        session_id: str = "", token: str = "", reason: str = "",
+        management_authorized: bool = False,
+    ) -> dict[str, Any]:
+        """Cancel an obsolete task with task:write, without taking ownership."""
+        if not reason.strip():
+            raise DomainError("cancellation_reason_required", "Provide a cancellation reason")
+        with self.database.connect(write=True) as connection:
+            if not management_authorized:
+                actor = self._authenticate(connection, project_id, session_id, token)
+                if actor["credential_id"]:
+                    credential = connection.execute(
+                        "SELECT * FROM agent_credentials WHERE id = ? AND project_id = ?",
+                        (actor["credential_id"], project_id),
+                    ).fetchone()
+                    if credential is None:
+                        raise DomainError("invalid_agent_token", "Credential no longer exists", status_code=401)
+                    _require_live_credential(credential)
+                    if "task:write" not in json_load(credential["permissions_json"], []):
+                        raise DomainError("agent_token_permission_forbidden", "Cancelling requires task:write", status_code=403)
+            task = self._require_task(connection, project_id, task_id)
+            if task["status"] == "cancelled":
+                return {"task": self._task_with_dependencies(connection, task)}
+            return self.update_task(
+                project_id, task_id, status="cancelled",
+                current_step=reason, session_id=session_id or None, token=token,
+                management_authorized=management_authorized,
+                _cancellation_authorized=True,
+            )
+
     @idempotent_write("task.update")
     def update_task(
         self,
@@ -8810,6 +8908,7 @@ Attach a workspace to a host, creating the host row if it is new.
         session_id: str | None = None,
         token: str | None = None,
         management_authorized: bool = False,
+        _cancellation_authorized: bool = False,
     ) -> dict[str, Any]:
         with self.database.connect(write=True) as connection:
             if session_id:
@@ -8819,7 +8918,13 @@ Attach a workspace to a host, creating the host row if it is new.
             # status=todo compatibility release below must never become an
             # unaudited way for another Session to release someone else's task.
             is_owner = bool(session_id) and task["owner_session_id"] == session_id
-            if session_id and task["owner_session_id"] not in {None, session_id}:
+            cancel_only = _cancellation_authorized and status == "cancelled" and all(
+                value is None for value in (
+                    title, description, acceptance_criteria, depends_on, priority,
+                    progress_percent, blocker_reason, next_step,
+                )
+            )
+            if session_id and task["owner_session_id"] not in {None, session_id} and not cancel_only:
                 raise DomainError("not_task_owner", "Only the task owner can update this task", status_code=403)
             if not session_id and not management_authorized:
                 raise _management_authorization_required("update this task")
@@ -8832,7 +8937,7 @@ Attach a workspace to a host, creating the host row if it is new.
             # A cancelled task must never be reopened through this method: it
             # is terminal, and the state machine below no longer offers the
             # edge that made a silent cancelled -> todo hop possible.
-            if is_cancelling and not (is_owner or management_authorized):
+            if is_cancelling and not (is_owner or management_authorized or cancel_only):
                 raise DomainError(
                     "management_auth_required",
                     "Cancelling a task requires the task owner's own credentials "
@@ -9149,7 +9254,8 @@ Attach a workspace to a host, creating the host row if it is new.
             cancellation_cleanup: dict[str, Any] | None = None
             if is_cancellation:
                 cancellation_cleanup = self._cancel_task_resources_locked(
-                    connection, project_id, task_id, session_id
+                    connection, project_id, task_id, session_id,
+                    all_task_leases=cancel_only,
                 )
             event_id = self._emit(
                 connection,
@@ -9169,7 +9275,10 @@ Attach a workspace to a host, creating the host row if it is new.
                     "changed_fields": changed_fields,
                     "blocker_reason": next_blocker_reason,
                     **(
-                        {"cancellation": cancellation_cleanup}
+                        {"cancellation": {
+                            **cancellation_cleanup,
+                            "reason": current_step.strip() if current_step is not None else "",
+                        }}
                         if cancellation_cleanup is not None
                         else {}
                     ),

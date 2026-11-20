@@ -251,8 +251,9 @@ def test_every_issued_prompt_carries_the_service_unavailable_constraint(
             linked_member_name="Chosen Agent",
         )
         assert SERVICE_UNAVAILABLE_LINE in result["prompt"], (profile_id, mode)
-        assert "service_unavailable" in result["prompt"], (profile_id, mode)
-        assert "不要把 Token 发布到 Room、日志或仓库" in result["prompt"]
+        assert "required_action" in result["prompt"], (profile_id, mode)
+        assert "凭据保存到客户端 MCP 设置" in result["prompt"]
+        assert "停止并报告" not in result["prompt"]
 
 
 @pytest.mark.parametrize("profile_id", ["workbuddy", "trae", "codex", "grok_build"])
@@ -296,7 +297,7 @@ def test_incremental_prompt_merges_one_credential_and_keeps_the_rest(tmp_path):
         software_identity=IDENTITY,
     )
     prompt = result["prompt"]
-    assert "不新建第二个 agentchatroom 连接器" in prompt
+    assert "写回同一条目" in prompt
     assert "credential-b" in prompt
     assert "credential-a" not in prompt
     assert "本次 Token 已关联成员" not in prompt
@@ -432,7 +433,7 @@ def test_issue_unlinked_token_then_generate_incremental_prompt(settings, tmp_pat
         result = response.json()
         assert token in result["prompt"]
         assert "原样保留客户端现有的软件身份三字段" in result["prompt"]
-        assert "不新建第二个 agentchatroom 连接器" in result["prompt"]
+        assert "写回同一条目" in result["prompt"]
         assert result["config_text"] == ""
         assert len(client.get(f"/api/v1/projects/{project['id']}/agent-tokens").json()["credentials"]) == 1
 

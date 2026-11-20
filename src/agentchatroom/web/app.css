@@ -3408,6 +3408,15 @@ dialog > .toast-region .toast.error {
     align-items: flex-start;
   }
 
+  .http-token-guide .integration-heading {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .http-token-guide .integration-cta {
+    width: 100%;
+  }
+
   .integration-chooser {
     grid-template-columns: 1fr;
   }

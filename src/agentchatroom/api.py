@@ -769,12 +769,19 @@ class AgentLeave(StrictModel):
 class AgentTokenCreate(StrictModel):
     name: str
     member_id: str | None = None
+    source_member_id: str | None = None
     permissions: list[str] | None = None
     expires_in_seconds: int | None = None
 
 
 class AgentTokenRotate(StrictModel):
     expires_in_seconds: int | None = None
+
+
+class TaskCancel(StrictModel):
+    session_id: str = ""
+    token: str = ""
+    reason: str
 
 
 class AgentTokenPermissionsUpdate(StrictModel):
@@ -2288,6 +2295,11 @@ def create_app(
             )
         }
 
+    @app.get("/api/v1/projects/{project_id}/onboarding-members")
+    def onboarding_members(request: Request, project_id: str) -> dict[str, Any]:
+        _require_management(request)
+        return {"members": service.list_onboarding_members(project_id)}
+
     @app.post("/api/v1/projects/{project_id}/members", status_code=201)
     def create_project_member(
         request: Request,
@@ -2488,8 +2500,9 @@ def create_app(
 
     @app.post("/api/v1/projects/{project_id}/agent-tokens", status_code=201)
     def issue_agent_token(
-        project_id: str, body: AgentTokenCreate
+        request: Request, project_id: str, body: AgentTokenCreate
     ) -> dict[str, Any]:
+        _require_management(request)
         return service.issue_agent_token(project_id, **body.model_dump())
 
     @app.delete(
@@ -3030,6 +3043,19 @@ def create_app(
             project_id,
             task_id,
             **payload,
+            management_authorized=management,
+            request_id=request.state.idempotency_request_id,
+        )
+
+    @app.post("/api/v1/projects/{project_id}/tasks/{task_id}/cancel")
+    def cancel_task(
+        request: Request, project_id: str, task_id: str, body: TaskCancel,
+    ) -> dict[str, Any]:
+        management = not body.session_id.strip()
+        if management:
+            _require_management(request)
+        return service.cancel_task(
+            project_id, task_id, **body.model_dump(),
             management_authorized=management,
             request_id=request.state.idempotency_request_id,
         )

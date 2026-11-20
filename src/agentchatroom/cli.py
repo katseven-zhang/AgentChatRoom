@@ -1480,6 +1480,13 @@ def build_parser() -> argparse.ArgumentParser:
     task_release.add_argument("--session-id")
     task_release.add_argument("--token")
 
+    task_cancel = commands.add_parser("task-cancel", help="Cancel an obsolete task and retain history")
+    task_cancel.add_argument("project_id")
+    task_cancel.add_argument("task_id")
+    task_cancel.add_argument("--reason", required=True)
+    task_cancel.add_argument("--session-id")
+    task_cancel.add_argument("--token")
+
     task_update = commands.add_parser("task-update", help="Update a task")
     task_update.add_argument("project_id")
     task_update.add_argument("task_id")
@@ -2233,6 +2240,16 @@ def main(argv: list[str] | None = None) -> None:
                 "reason": args.reason,
                 "session_id": args.session_id,
                 "token": args.token,
+            },
+        )
+    elif args.command == "task-cancel":
+        result = call_api(
+            "POST",
+            f"/api/v1/projects/{args.project_id}/tasks/{args.task_id}/cancel",
+            {
+                "reason": args.reason,
+                "session_id": args.session_id or "",
+                "token": args.token or "",
             },
         )
     elif args.command == "task-update":

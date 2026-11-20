@@ -100,21 +100,19 @@ def test_public_config_capability_bit_matches_reachable_profiles(settings, tmp_p
         assert has_managed_profile
 
 
-def test_web_offers_every_transport_the_backend_publishes():
+def test_web_uses_generic_http_while_legacy_transports_remain_api_compatible():
     markup = (REPO / "src" / "agentchatroom" / "web" / "index.html").read_text(
         encoding="utf-8"
     )
     javascript = (REPO / "src" / "agentchatroom" / "web" / "app.js").read_text(
         encoding="utf-8"
     )
-    for transport in ("http", "local", "remote"):
-        assert f'data-integration-transport="{transport}"' in markup, transport
-    # A profile selector, without which "local" always resolves to `generic`.
-    assert 'id="integration-client-profile"' in markup
-    assert "<label for=\"integration-client-profile\">" in markup
-    # Availability comes from the served transports block.
-    assert "transports.streamable_http?.enabled" in javascript
-    assert "transports.remote_stdio_bridge?.enabled" in javascript
+    assert 'id="integration-client-profile"' not in markup
+    assert 'id="token-config-format"' not in markup
+    assert 'id="integration-transport-tabs"' not in markup
+    assert 'id="integration-http-token-guide"' in markup
+    assert 'state.integrationFormat = "generic"' in javascript
+    assert "OAuth" in markup
 
 
 # ---------------------------------------------------------------------------

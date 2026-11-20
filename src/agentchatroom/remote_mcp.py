@@ -115,6 +115,8 @@ class RemoteCoordinator:
                     result = self.service.create_task(project_id, actor_session_id=session_id, token=session_token, **kwargs)
                 elif operation == "assign":
                     result = self.service.assign_task(project_id, assigned_by_session_id=session_id, token=session_token, **kwargs)
+                elif operation == "cancel":
+                    result = self.service.cancel_task(project_id, session_id=session_id, token=session_token, **kwargs)
                 elif operation == "task":
                     result = review_repository_hint(
                         self.service.get_task_evidence(project_id, kwargs["task_id"]),
@@ -215,6 +217,11 @@ def create_remote_app(service: Any, provider: RemoteOAuthProvider | None = None)
         review_repository carries the report's verified HTTPS repository (or a project fallback
         with its source/warning); no local paths are exposed."""
         return await invoke("room:read", project_id, "task", task_id=task_id)
+
+    @tool("task:publish")
+    async def task_cancel(project_id: str, task_id: str, reason: str) -> dict[str, Any]:
+        """Cancel an obsolete task with a reason, retaining its history and audit trail."""
+        return await invoke("task:publish", project_id, "cancel", task_id=task_id, reason=reason)
 
     @tool("room:read", read=True)
     async def task_list(project_id: str, phase: str | None = None) -> dict[str, Any]:
