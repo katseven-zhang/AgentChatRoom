@@ -118,6 +118,7 @@ def test_cancel_rechecks_permissions_and_normal_update_keeps_ownership(service, 
 def test_generic_prompt_is_actionable_without_defensive_boilerplate(service, project_dir):
     project = service.create_project(root_path=str(project_dir))
     profile = build_mcp_integration(service.settings, project=project)["profiles"]["generic"]
+    assert "task_cancel(task_id=..., reason=...)" in profile["project_instructions_text"]
     for mode, identity in (
         ("first_setup", {"software_key": "sample", "software_name": "Sample", "software_client": "standard-mcp"}),
         ("add_project", None),

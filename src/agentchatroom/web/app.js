@@ -2011,8 +2011,11 @@ function memberStatusClass(status) {
 function renderTokenMemberOptions(selected = "") {
   const activeMembers = (state.onboardingMembers || state.members).filter((member) => member.status === "active");
   const selectedMissing = Boolean(selected) && !activeMembers.some((member) => member.id === selected);
+  const unlinkedLabel = state.pendingHttpSetup?.mode === "add_project"
+    ? "不关联；沿用该客户端已有的软件身份"
+    : "不关联；首次连接时按下面填写的显示名称自动创建成员";
   elements["token-member"].innerHTML = [
-    '<option value="">不关联；首次连接时按下面填写的显示名称自动创建成员</option>',
+    `<option value="">${unlinkedLabel}</option>`,
     ...(selectedMissing
       ? [`<option value="${escapeHtml(selected)}">先前选择的成员已不在有效列表中，请重新选择</option>`]
       : []),
