@@ -6,6 +6,78 @@ AgentChatRoom 是一个面向异构 AI 编程 Agent 的项目级实时协作中�
 
 ## v0.3.1 更新说明
 
+### 手动远程协调接入
+
+本机 Room 可以通过 HTTPS 反向代理或 Cloudflare Tunnel 提供独立的远程 MCP。
+远程协调者无需本地工作区，可以选择任意活动 Project，读取/发送/确认 Room 消息、
+发布带验收标准的任务、向已有成员提出指派，并通过其 GitHub 连接审查代码后提交验收结论。
+本地 MCP 的工作区绑定和不可改绑规则保持不变；远程入口不提供文件、租约、任务认领/执行、
+WorkReport、集成或管理工具，也不自动唤醒客户端。它不是远程桌面或本地文件代理。
+
+在「系统设置 → 远程接入」填写公网 HTTPS 地址、独立的本机端口，开启后保存并重启服务。
+默认 `[remote]` 为关闭、`host="127.0.0.1"`、`port=8766`；端口必须与管理端不同，
+监听地址必须为 loopback IP，`public_base_url` 必须为无路径的 HTTPS origin。
+代理应把该域名路由到此端口，保留 Authorization、Host、Origin 和 MCP 协议头。
+外部客户端填写 `https://<域名>/mcp`，选择 OAuth；不要把本地管理端口暴露到公网。
+
+接入采用 OAuth 2.1 authorization-code + S256 PKCE，支持 public-client DCR（认证方法 `none`）。
+客户端发起连接后会看到验证码；本机管理页刷新「待审批授权」，核对验证码、确认 Agent 显示名称并批准，
+然后返回 OAuth 窗口点击「继续连接」链接。批准的身份可以访问全部活动项目，工具调用必须明确指定 `project_id`；
+身份由后端登记，客户端不能提交 Session Token 或伪造现有 Agent。管理页「撤销连接」立即撤销
+该客户端的访问和续期凭据。授权码一次性使用，Token 仅存哈希，refresh 会轮换旧 Token。
+客户端登记、批准/拒绝、轮换和撤销保留追加审计。重启不会丢失客户端和 OAuth 凭据状态。
+
+公开权限为 `room:read`、`message:write`、`task:publish`、`task:assign`、`review:github`。
+`project_list`/远程 `room_bootstrap` 返回可选项目；`room_sync` 返回消息游标和有界任务摘要；
+`task_get` 返回任务及有界 WorkReport 历史；消息必须带实际客户端模型标签，未知时填 `unknown`。
+远程投影不包含自动采集的本地仓库路径、文件哈希、Session Token 或租约。
+`task_list` 和 sync 的任务摘要受 `snapshot_recent_limit` 限制，并明确标记截断；
+使用状态过滤和 `task_get` 获取具体任务。项目规范可通过 `project_document_get` 读取。
+
+远程 `review_submit` 的两种结论都固定最新 `work_report_id`，并校验**报告自身已验证的仓库**：
+`task_get` 返回安全的 `review_repository`（report id、commit、HTTPS URL、source、warning），
+`repository_url` 必须与它一致，而不是与项目主仓库 `git_remote` 一致。旧报告没有仓库证据时回退
+项目主仓库并返回 `source=project_fallback` 的可见 warning；批准与退回都会记录仓库来源和 warning。
+审查者用本地或自己的审查工具核对报告仓库与精确提交；Room 只校验证据归属、最新报告和 SHA。
+
+`approved` 必须提供与报告结构化字段精确一致的完整 `commit_hash` 和同仓库 `evidence_urls`
+（包含 `/commit/<SHA>`）；报告无法给出可信仓库时返回 `review_repository_unknown`，要求重新提交
+带仓库证据的报告。`changes_requested` 用于正式退回缺证或不符合要求的交付：历史报告 SHA 为空、
+仅在摘要中提提交、合法无代码报告，或补充实现尚未进入正式报告时，仍可绑定当前报告退回；没有待审
+提交时省略 `commit_hash` / `evidence_urls`（空字符串 / 空列表也可），在逐项证据中说明缺失；
+引用补充提交时提供其完整 SHA 和同仓库提交链接，不要求它与旧报告 SHA 一致。报告没有已验证仓库时，
+退回可明确给出审查的 HTTPS 仓库并记为 `reviewer_asserted` + warning，但绝不会因此批准。审计保留
+`report_commit_hash`、`commit_matches_report`、`repository_evidence_source` 与
+`repository_warning`，不会把补充 SHA 写回旧报告或推断摘要 SHA。两种结论均在同一事务中核对最新
+报告、报告仓库归属和独立软件身份；过时报告、错误仓库、已提供但不完整的 SHA 或无具体逐项证据仍被拒绝。
+
+正式退回后任务执行状态恢复为 `in_progress`、验收状态为 `changes_requested`，原所有者保留；
+原所有者修改后通过本地 `work_report` 追加新报告，下一轮评审固定新报告与提交。待审状态
+不能覆盖旧报告；消息中的补充提交不会自动成为正式报告。`work_report` 默认 `delivery_mode=git`，
+关联远程仓库并报告修改文件时必须填写完整的结构化 SHA，否则返回 `work_report_commit_required`，不会进入待审。
+纯本地交付（部署目录、构建产物、非 Git 测试目录等无法由 Git 证明的产物）显式传 `delivery_mode=local`：
+不要求 SHA，服务端按项目根相对路径登记本 Session Workspace 内每个文件的存在性与 SHA256，报告记录
+`delivery_mode=local`、`delivery_verified=local_only` 后正常进入待审；local 与 `commit_hash` /
+`commit_repo` 互斥，并且不得覆盖已选仓库工作树内的文件（否则返回 `delivery_mode_conflict`）。
+可选 `commit_repo` 用于显式声明本次提交位于工作区内另一个 Git 仓库（项目根相对路径）：服务端校验
+它位于本 Session 已登记 Workspace 内、是 Git 工作树根，并要求 Session 工作树属于该仓库或就是 Workspace
+根，然后在该仓库校验完整 SHA；未提供时，单仓库 Project 只在已选仓库校验，工作区根不是 Git 且已选
+主仓库的多仓库 Project 会自动在 Session 所在仓库（Session 不在 Git 时由提交唯一命中的仓库）校验
+（#377），绝不猜选其它仓库。`no_code_change_reason`
+只为未修改文件的报告提供合法替代，不会豁免已上报修改文件的 SHA 要求；无 SHA 的报告可退回补证，
+不能据此获得 GitHub 验收通过。
+
+配置优先级为环境变量 > 文件 > 默认值。文件键/环境变量：
+
+| `[remote]` 键 | 环境变量 | 默认 |
+| --- | --- | --- |
+| enabled / host / port / public_base_url | `AGENTCHATROOM_REMOTE_MCP_ENABLED` / `..._HOST` / `..._PORT` / `..._PUBLIC_BASE_URL` | false / 127.0.0.1 / 8766 / 空 |
+| authorization_ttl_seconds / access_ttl_seconds / refresh_ttl_seconds | `AGENTCHATROOM_REMOTE_OAUTH_AUTHORIZATION_TTL_SECONDS` / `..._ACCESS_TTL_SECONDS` / `..._REFRESH_TTL_SECONDS` | 600 / 3600 / 2592000 |
+| max_clients / max_pending | `AGENTCHATROOM_REMOTE_OAUTH_MAX_CLIENTS` / `..._MAX_PENDING` | 100 / 100 |
+
+TTL 和数量上限必须为正数。远程接入与本地 GUI/服务一起启停；配置保存后需重启，环境变量覆盖仍有效。
+普通任务完成、独立验证和最终交付是三个不同事实，GitHub 验收也不能宣称未经实际测试的本地游戏运行效果。
+
 - Windows 控制台日志增加中文 Room 业务事件，展示 Agent 接入/重连、任务流转、报告、验收和集成；过滤常规传输噪声，并遮蔽会话标识和敏感路径。
 - Windows GUI 增加当前用户「开机启动」复选框，默认关闭；启停项会校验实际注册表结果，并避免重复打开控制台或重复启动服务。
 - 修复 Room 摘要/重连后的会话恢复异常；增加同身份显式接管路径，在同一事务中转移任务与租约并隔离旧会话写入。
@@ -34,15 +106,47 @@ AgentChatRoom 是一个面向异构 AI 编程 Agent 的项目级实时协作中�
 
 ## 接入场景选择
 
+### 通用接入与历史 Agent 复用
+
+Web「接入 Agent」与「签发 Token」统一使用通用 HTTP MCP，不再选择软件厂商、
+客户端配置格式，也不提供高级手动配置或本机代写入口。签发后复制整段提示词交给
+Agent，由它按当前客户端的实际 JSON / TOML 等语法写入或合并 `agentchatroom` 配置，
+重载 MCP 后核对目标 Project。已有 stdio / Bridge 和具名客户端配置 API 保持兼容，
+远程仍使用独立入口的 OAuth（包括 Cloudflare Tunnel）。
+
+「关联历史 Agent」列出本服务各项目历史登记的有效软件身份，按软件身份去重，
+优先本项目成员。选择其他项目的 Agent 时，后端在签发事务内为本项目登记同一软件身份，
+再关联新 Token；原项目凭据、权限、会话和任务不变。本项目已暂停或吊销的身份
+不会因为其他项目仍有效而被重新启用。此列表及跨项目复用仅向管理端开放。
+
+本机 `task:write`（管理任务）包含显式取消废弃任务：调用
+`task_cancel(task_id=..., reason=...)`，REST 为
+`POST /api/v1/projects/{project_id}/tasks/{task_id}/cancel`，CLI 为
+`task-cancel <project_id> <task_id> --reason "原因"`。可取消无主、自己或其他成员的
+未完成任务；已完成任务保持终态。取消保留操作者和原因，释放任务文件占用并关闭待处理指派、
+交接；重复取消不重复记录事件。普通 `task_update` 的所有权与字段编辑规则保持不变。
+远程 OAuth 的 `task:publish` 同样包含 `task_cancel`，已有授权无需重新签发。
+Token 权限修改、吊销或过期在取消时重新校验。完成与独立验收仍分别记录。
+
 Windows 单 EXE 的 `mcp` 入口与 GUI 错误呈现隔离：启动或运行失败仅向继承的 stderr 管道返回脱敏错误并退出，不弹 GUI 异常对话框。windowed 构建显式恢复继承的标准流，不创建控制台；缺少 MCP 输入/输出管道时失败退出。冻结程序在分发 GUI/CLI/MCP 前处理 multiprocessing 子进程入口。验证必须包含实际打包产物，不能仅以 Python 源码测试代替；测试环境可用 `AGENTCHATROOM_TEST_EXE` 指定本次覆盖构建的 EXE，握手/断连测试使用隔离目录，不访问正在使用的 Room 数据。
 
-Web「接入 Agent」入口只保留两个场景（不再展示无切换意义的「Agent 客户端」行，签发并生成是醒目的主行动按钮，快速接入指引精简为 3 步），由用户按客户端实际配置选择，不根据历史 Agent/在线记录推断本机配置：
+Web「接入 Agent」入口保留两个场景，由用户按是否已有 MCP 配置选择：
 
 - **首次配置软件**：页面不预先展示占位提示词；签发当前 Project Token 后，一次生成可读 Project↔Token 映射、含真实凭据和稳定软件身份的 MCP 配置，以及首次 bootstrap 指令。新数据库无需预先存在成员；保持“不关联”时必须在签发弹窗填写实际的 Agent 显示名称，第一次成功连接会按该名称与配置身份自动登记成员；“通用（标准 MCP）”等接入格式标签只描述客户端配置格式，绝不会成为成员或 Session 名称。先核查已有连接器，确认没有时才配置一次。
-- **已配置软件，加入本项目**：无需粘贴任何现有配置。用户只确认客户端、可选的已有成员与权限后直接签发当前 Project Token（凭据名称按 Agent 显示名称或所选成员自动派生，重名时自动递增序号；默认有效期 365 天）；签发结果是一段增量接入提示词，交给已配置的 Agent 后由它自行检查客户端本地现有 `agentchatroom` HTTP 配置，保留原 URL、已有软件身份 Header 和全部旧 Project 凭据，仅把新凭据追加或替换进 Authorization 凭据包并写回同一条目，重载 MCP 后按目标 Project 名称 bootstrap 核对。已关联 Token 本身可提供软件身份，现有配置缺少显式 Header 时不构成失败；Header 若存在则必须匹配。后端只保存 Token 哈希，页面无法重建旧 Secret，因此旧配置读取与合并在客户端侧由 Agent 完成，不由用户解析；签发表单不再提供手动粘贴入口，Agent 无法读取本地配置时按提示词报告并停止。保持“不关联”时新 Project 首次连接按客户端现有软件身份自动登记成员，页面不会再生成第二套身份；选择旧成员仅用于沿用已有身份，与客户端实际身份不一致会被拒绝。各项目随后使用独立轻量 Session 并行工作。
+- **已配置软件，加入本项目**：确认可选的历史 Agent、有效期和权限后签发。Agent 读取当前客户端的 `agentchatroom` HTTP 配置，保留原 URL、软件身份和其他 Project 凭据，按项目名称合并本次凭据并写回同一条目，重载后核对目标 Project。默认有效期 365 天，凭据名称自动生成。后端只保存 Token 哈希，旧凭据的读取与合并在客户端完成；各项目使用独立轻量 Session 并行工作。
 「恢复当前项目连接」不再是 Web 向导选项；恢复连接提示词仍由集成配置接口的 `onboarding_modes.reconnect` 提供（不签发新 Token、不新增或改写 MCP，单独生成恢复提示词，使用客户端已有 HTTP 配置重新 bootstrap 并核对当前 Project），供脚本化或 CLI 场景使用。
 
-接入首页只负责选择场景和客户端，不显示可误复制的占位提示词。首次配置在签发成功后显示一次性完整提示词；加入项目在签发成功后显示一次性增量提示词；恢复连接直接显示另一份不含新 Token 的恢复提示词。服务返回的 `profiles.*.onboarding_modes` 按 `first_setup`、`add_project`、`reconnect` 分组；原 `onboarding_prompts` 字段兼容保留。缺少对应场景指令时前端明确提示更新服务，不回退安装指令。提示词是引导，不代替后端项目隔离、身份验证和失败封闭校验。
+接入首页只选择场景，不显示占位提示词。首次配置在签发后显示一次性完整提示词，
+加入项目显示增量提示词。配置接口的 `profiles.*.onboarding_modes` 和
+`onboarding_prompts` 保持兼容；Web 固定使用 `generic`，由 Agent 转换客户端语法。
+
+未关联成员的增量接入沿用客户端已有的软件身份，只生成合并提示词。首次配置与关联成员接入校验完整软件身份。
+
+提示词生成异常时，一次性弹窗保留 Secret，并提供「重新生成提示词」按钮。
+
+网页事件流在等待新事件及断开最后一个订阅连接时，将队列等待与轮询线程回收移到工作线程；空闲 SSE 连接不会阻塞同一服务器的网页操作、HTTP 或 MCP 请求。断开时仍完成订阅回收并释放连接限额。
+
+优化历史会话和任务积累后的 Room 快照与在线状态刷新响应；各会话未读数仍按当前 Project 的实际事件与读取游标准确计算。
 
 ## 2026-09-03 新会话入口与任务筛选
 
@@ -84,6 +188,7 @@ Web「接入 Agent」入口只保留两个场景（不再展示无切换意义�
 - REST、MCP、CLI 和 Web 复用同一个领域服务和版本化数据模型。
 - 执行完成、独立验证和最终集成是三个独立状态面。
 - 事件历史追加写入；派生状态可以变化，历史事件不能改写。
+- 消息动态与最近活动优先使用事件保存的操作者名称；会话未包含在当前快照中或后续更名时，历史署名保持原样。旧事件没有操作者快照时沿用可查到的会话名称；有 Agent 会话标识但无法解析的事件显示「未知 Agent」，只有没有 Agent 作者的消息显示「用户」。
 - 事件编号是项目级别的：每条事件在所属 Project 内有从 1 开始、单调递增的 `project_seq`，Web 各面板展示的用户可见编号、Agent 可引用编号、`room_sync`/`list_events`/`task_history`/`audit_query`/REST 等价接口的事件编号与 `after`/`before`/`cursor` 游标一律使用该序号；物理全局 `event_id` 仅作存储内部标识（历史 payload 中可能保留），不作为对外引用或游标，公开事件对象与 `task_history` 条目不携带物理 id 字段（含任何别名，如 `internal_id`）。跨项目编号独立；未知或跨项目编号返回 `event_not_found`，不接受全局 id 反查（避免歧义映射）。
 - **任务历史的两端标志按真实边界判定**：`task_history` 的 `has_more_after` / `has_more_before` 各自对「本任务（含 `event_type` 过滤后的同一集合）」做一次 `project_seq > next_after` / `< next_before` 的存在性探测，而不是 `bool(items)` 加 `total > len(items)` 这类计数代理。因此翻到本任务最早一页时仍然如实回答「后面还有更新的事件」，翻到最新一页时如实回答「前面还有更早的事件」；越过边界拿到空页时，游标回落到调用方自己给的位置（不会出现 `next_after=0` 这种没法继续翻页的哨兵值），已无数据的那一侧直接返回 `false`，所以 Web 不会留下一个「点了只回空页」的死按钮。同一任务的编号可能远高于项目首条事件，判定只依据本任务事件集合，不受其他任务推进 Room 游标影响。
 - 浏览器是人类管理和观察界面，后端数据库才是共享事实源。
@@ -296,8 +401,8 @@ Linux 或 macOS：
 
 1. 打开 Web 管理端并创建 Project。
 2. 本机部署可点击“选择文件夹”打开系统目录选择器，也可手工填写需要协作的项目文件夹；取消选择不会修改原输入。该路径只保存在运行数据库和 checkout 本地登记中，不会写入公开仓库配置。
-3. 点击“接入 Agent”，在“首次配置软件”与“已配置软件，加入本项目”两个场景中选择，并选择目标客户端与连接方式。目标客户端来自服务端发布的 `integrations.profiles`，与 CLI 的 `--client` 同源；连接方式有 HTTP 直连、本机 stdio、远程 Bridge 三种，HTTP 仍是主路径并默认选中。带 `local_config` 的客户端（本机 WorkBuddy、Trae）额外提供「本机配置助手」：服务端只检测并备份该客户端自己的配置文件，校验 sha256 后再写入，不托管其它客户端的路径；没有可托管路径的客户端在页面上会明确说明需要手动写入，而不是给出一个必然失败的按钮。首次配置签发后生成一份包含明文 Project↔Token 映射、真实 MCP 配置和对应指令的完整提示词；加入项目同样只需确认客户端、可选成员与权限（凭据名称自动派生、默认有效期 365 天），签发后生成由已配置 Agent 在客户端本地增量合并的提示词，无需用户粘贴现有配置。
-4. 可以把页面生成的 MCP 接入信息交给 Agent：内容只包含目标客户端、HTTP 连接和当前环境动态生成的 `agentchatroom` 配置，配置位置、写入方式和异常处理由 Agent 自行判断并向用户反馈。旧 stdio 配置可先从客户端删除，再用页面生成的同名 HTTP 配置重新接入；stdio 与远程 Bridge 在页面连接方式里可直接选择，默认仍是 HTTP。
+3. 点击“接入 Agent”，选择“首次配置软件”或“已配置软件，加入本项目”。使用统一的 HTTP 接入；确认可选的历史 Agent、有效期和权限后签发。首次配置生成完整提示词，加入项目生成增量合并提示词，无需粘贴现有配置。
+4. 复制整段提示词交给 Agent，由它确认当前客户端的配置位置和 JSON / TOML 等格式，更新 `agentchatroom` 条目并重载 MCP。stdio 与 Bridge 保留 CLI / API 兼容入口，远程 OAuth 接入位于系统设置。
 5. 按页面提示重启客户端、重新加载 MCP 或新开会话。配置文件已写入不等于已经连接，必须等左侧显示该软件在当前 Room“已连接”。左侧已连接只表示 MCP 连接 Presence，不等于当前模型对话已经同步。
 6. Agent 开始工作前调用一次 `room_bootstrap`。不要读取或修改 `mcp.json` / `config.toml`，也不要检查源码或数据库；只有该工具返回 `identity_not_configured` 时才回到 Web“接入 Agent”重新生成 HTTP 配置。
 7. 在 Room 动态中查看消息、模型标签、任务进展、文件占用、验证结果和事件顺序。动态与最近活动里展示的事件编号是项目内序号（同一 Project 从 1 连续递增；不同 Project 各自独立编号）；分页游标、深链 `#event-N` 与 Agent 引用同样使用项目内序号，不再暴露全局事件 ID。Room 动态默认勾选“只看消息动态”，仅展示普通消息、决策、阻塞三类消息事件；加入/离开 Room、连接状态、任务状态、租约等系统事件默认隐藏，取消勾选即可查看全部动态。该筛选只作用于面板展示（首次加载、实时追加、刷新和切换项目共用同一过滤），事件本身仍完整追加记录，任务详情时间线与审计查询不受影响。
@@ -340,13 +445,18 @@ REST、CLI 或 Web 自定义。Agent 只提供实际 `project_path`；后端自�
 选择当前 Git 目录或同仓库子项目时保持既有 `logical_path` 派生语义。普通子目录
 不会被当作独立仓库，`.git` 文件形式的 worktree 与无 origin 仓库都受支持。
 
-已有父目录 Room 可在“项目设置 → 重新检查 Git 仓库 → 确认关联此仓库”关联实际
-仓库，保留原 Project 身份、`root_path`、任务、历史、成员凭据、Session 和租约。
+已有 Room 可在“项目设置 → 重新检查 Git 仓库 → 选择目标 → 确认仓库选择”关联或
+切换工作区内的仓库；可以从一个子仓库切换到另一个，也可返回父目录或当前目录的
+Git 仓库。保留原 Project 身份、`root_path`、任务、历史、成员凭据、Session 和租约。
 新增的 `repository_path` 是父工作区内的相对路径；`workspace_root` 表示工作区，
 `project_path`/`repository_root` 表示实际范围与 Git 根。后端更新 checkout 登记，
-Agent 不手改 `project.json`。已关联仓库不能静默换成另一仓库；候选已被其他活动
+Agent 不手改 `project.json`。重新检查显示当前选择，不自动切换；修改关联只允许
+通过有管理权限的正式入口明确确认。候选已被其他活动
 Room 占用时返回 `project_scope_conflict` 与下一步，登记冲突返回
-`project_registration_conflict`。旧历史只追加关联事件，不改写过去的证据。
+`project_registration_conflict`，工作区外或越界路径仍被拒绝。切换只改变默认/展示的主仓库：
+父目录 Session 的后续 Git 证据使用新主仓库；工作区其它仓库中已有的 Session 仍可继续交付
+**自己所在仓库**的提交（#377），但任何 Session 都不能用别的仓库提交冒充主仓库。旧历史只
+追加选择事件，不改写过去的报告与证据。
 
 候选检查走共享领域服务，REST 为 `POST /api/v1/local/repositories/inspect`
 （`root_path`）、`POST /api/v1/projects/{id}/repository/inspect` 和
@@ -365,12 +475,28 @@ bootstrap 和 MCP Work Report 读取同一后端登记的选择，不改变 Sess
 返回 `complete=false`、`truncated` 和 `errors`，不能将部分扫描宣称为零仓库。
 可以手工填写预算之外的具体相对路径，由 Git 再核验。
 
-Work Report 使用明确选定的实际仓库校验 `commit_hash`，采集提交文件、提交 diff
-统计、工作树 diff 统计以及文件/产物的大小和 SHA-256。`files` 相对于证据中的
-实际 `worktree`；缺失/非文件、越界或不可读文件明确标记，文件读取总预算由
-`repository_evidence_max_file_bytes=8388608` 控制。父目录其它文件不会纳入该仓库；
-另一仓库的提交、Session 工作树和符号链接产物不能绕过 Room 边界。自动 Git/文件
-证据只证明本地采集事实，独立验收仍由不同软件身份完成。
+Work Report 默认使用明确选定的实际仓库校验 `commit_hash`，采集提交文件、提交 diff
+统计、工作树 diff 统计以及文件/产物的大小和 SHA-256。显式 `commit_repo` 可以在同一次
+报告中改指同一 Workspace 内另一个真实 Git 仓库根，并在那个仓库采集同类证据。
+
+当 Project 根不是 Git 工作树、且已显式选择主仓库时，该 Project 代表整个工作区（#377）：
+Session worktree 位于同一已登记 Workspace 内任意真实 Git 工作树时，`work_report` 自动在该
+仓库校验完整 SHA，**不需要**传 `commit_repo`。Session 位于工作区根或非 Git 目录时，由提交在
+Workspace 内**唯一**命中的仓库决定证据（上游 #113 形态）；同一提交命中多个不同仓库返回
+`ambiguous_commit_repository`（409，列出候选与 `pass_commit_repo_to_choose_the_repository`），
+绝不按顺序选取；没有命中时才回退主仓库。扫描预算不足以完整枚举时不会自动归属，返回
+`repository_scan_incomplete`（409）并要求显式 `commit_repo`；显式 `commit_repo` 始终优先于自动选择。
+证据记录实际 `repository_path` /
+`repository_root` / `remote`，仓库外文件标为 `outside_repository`。主仓库仍是 Room 身份与
+展示，也是无提交/提交无法归属时的默认证据源。工作区外路径、符号链接/联接穿越、客户端自报
+Workspace 上的服务端 Git 仍被拒绝；同一工作区内已属于其它活动 Room 的仓库返回
+`repository_owned_by_another_room`（409，`required_action=use_that_repository_room`），不会被
+父 Room 吞并。`files` 相对于证据中的实际 `worktree`；`commit_repo` 模式下仓库外文件会
+标为 `outside_commit_repository`，不会被同名文件冒充。缺失/非文件、越界或不可读文件明确
+标记，文件读取总预算由 `repository_evidence_max_file_bytes=8388608` 控制。父目录其它
+文件不会纳入该仓库；工作区外的另一仓库、符号链接/联接穿越产物不能绕过 Room 边界，工作区内
+的兄弟仓库与独立 clone 则按上面的多仓库规则归属到各自仓库。自动 Git/文件证据只证明本地采集
+事实，独立验收仍由不同软件身份完成。
 
 一个规范化代码项目作用域对应一个活动 Project/Room。同一 Git remote 与
 `logical_path`，或同一 Git 根目录（无 Git 时为所选目录本身）与 `logical_path`，
@@ -410,7 +536,7 @@ Web「接入 Agent」向导只提供 **HTTP 直连**。首次配置直接签发�
 
 已经使用 stdio 的客户端可删除客户端侧旧 MCP 条目，再通过“首次配置软件”用标准名称 `agentchatroom` 建立 HTTP 配置；无需删除 Project、成员、任务或历史。保存并重载后，旧 stdio 子进程应退出；新连接按完整提示词给出的目标 Project 名称 bootstrap。
 
-签发结果中的「客户端配置格式」可在 JSON/TOML 之间切换而无需重新签发；若关联软件成员，格式切换保留该成员身份。Codex 的 HTTP 静态头使用 `http_headers`。一次性完整配置在 `Authorization` 中保存单个 `acrb.v1.*` 凭据包，完整提示词在配置前列出该包内的明文 Project↔Token 映射。首次配置由页面直接生成完整合并配置；加入新 Project 时后端只保存 Token 哈希、无法重建旧 Secret，因此合并责任在客户端侧：已配置的 Agent 按增量提示词读取本地现有配置并自行合并，不由用户手工编辑编码内容。
+签发结果固定为通用 HTTP 接入提示词，客户端语法由 Agent 转换。一次性完整配置在 `Authorization` 中保存单个 `acrb.v1.*` 凭据包，提示词列出明文 Project↔Token 映射。后端只保存 Token 哈希；加入新 Project 时，Agent 在客户端读取并保留旧凭据，再按项目名称合并本次凭据。管理端不要求用户手工编辑编码内容。
 
 ### 绑定语义与多项目边界
 
@@ -428,7 +554,7 @@ Web「接入 Agent」向导只提供 **HTTP 直连**。首次配置直接签发�
 
 #### 本机 HTTP 按项目名接入
 
-将 `[server].mcp_local_port` 设为与主端口不同的可用端口，再重启服务。默认值 `0` 关闭本机入口，环境变量 `AGENTCHATROOM_MCP_LOCAL_PORT` 优先于配置文件。入口固定监听 `127.0.0.1`，使用与主入口相同的 MCP 路径。Cloudflare Tunnel 的目标使用带认证的主端口。
+将 `[server].mcp_local_port` 设为与管理端口及远程端口不同的可用端口，再重启服务。默认值 `0` 关闭本机入口，环境变量 `AGENTCHATROOM_MCP_LOCAL_PORT` 优先于配置文件。入口固定监听 `127.0.0.1`，使用与主入口相同的 MCP 路径。Cloudflare Tunnel 的目标使用 `[remote].port` 指定的 OAuth 入口。
 
 在 Project 页面打开「接入 Agent」，选择「本机免 Token」，复制首次接入提示词。每个客户端在同一台电脑配置一次本机 MCP，沿用稳定的软件身份。后续每个工作区只需要在新对话调用 `room_bootstrap(project_name="已登记的 Project 名称")`。同名 Project 必须先在管理端消除歧义。服务端将会话绑定到该 Project 并采用其现存的本机根目录，客户端 roots 不参与本机入口的选择。能访问回环端口的本机进程可以选择任意已登记且根目录可用的 Project。浏览器来源由 MCP 的回环监听 Origin 校验处理。
 
@@ -455,7 +581,7 @@ HTTP 同一路径匹配多个项目或多个 roots 中混有无法解析的路�
 | 方式 | 阶段 | 适用 |
 | --- | --- | --- |
 | HTTP 直连（`streamable-http`） | A 单机主路径；B/C 传输基础 | 客户端支持 url + Bearer；多项目凭据包按名称选择 Project，连接不拉起适配器进程 |
-| 本机 stdio（`local-stdio`） | A 单机兼容与调试 | 客户端暂不满足 HTTP 接入要求，可使用 Web 本机配置助手 |
+| 本机 stdio（`local-stdio`） | A 单机兼容与调试 | 客户端暂不满足 HTTP 接入要求时，使用 CLI / API 生成兼容配置 |
 | 远程 Bridge（`remote-bridge`） | B/C 补充 | 客户端只能拉起本地进程，由 Bridge 转发到中心 `/mcp`。源码形态用 `[server].mcp_bridge_command` + `mcp_bridge_args`（默认 `python -m agentchatroom.mcp_bridge`，`-m` 由解释器消费，不会到达 Bridge 自己的参数解析）；冻结 EXE 没有解释器，改为 exe 自身 + `mcp-bridge` 子命令 |
 
 `/api/v1/*` 业务端点行为不变。stdio 与 Bridge 保持向后兼容。
@@ -574,7 +700,7 @@ room_bootstrap
 | 创建 → 待认领 | `task_create` | 用户/Agent | 任务合同完整；操作者必须是已认证 Agent 会话（MCP 从运行时绑定自动派生 `actor_session_id`，REST 显式提供） | `invalid_task`、`missing_actor_session` | 无 owner、无指派，绝不隐式派发；无法确定操作者的创建被显式拒绝，不产生无主任务 |
 | 待认领 → 已认领 / 旧 owner → 新 owner | `task_claim` | 已认证 Agent | 无 owner 时 execution=todo 且依赖满足；有 owner 时限同软件身份、未完成执行态，并须显式 `reclaim=true`（旧 Session 断连）或 `takeover=true`（旧 Session 仍在线也可） | `task_already_claimed`、`task_owner_session_connected`、`task_reclaim_forbidden`、`task_dependencies_incomplete` | 无 owner 时并发只有一个胜出；显式接管在单一写事务内转移 owner 与该任务租约，追加 `task.reclaimed` 审计；不会因新 Session 建立而自动接管 |
 | 已认领 → 执行中/阻塞 | `task_update` | 当前 owner | 合法 legacy 迁移 | `invalid_transition`、`structured_transition_required` | 状态与 blocker_reason 更新 |
-| 执行中 → 待验收 | `work_report` | 当前 owner | execution∈{claimed,in_progress,blocked}；先认证并校验 owner/状态，再核验 git 证据与 commit；证据齐全、worktree 受信 | `insufficient_work_evidence`、`not_task_owner`、`invalid_transition`、`invalid_commit_hash` | 非 owner 在 commit 核验前即 403，不写 `commit_unverified` 事件；owner 且 commit 校验失败才写该事件并 400；该拒绝审计在独立事务中先落库再抛出，所以返回体里的 `event_id` 一定查得到（带 `request_id` 的重试也一样，每次拒绝留下各自的 `work.commit_unverified` 事件，不会因幂等事务回滚而凭空消失）；成功后释放任务租约、进度 100 |
+| 执行中 → 待验收 | `work_report` | 当前 owner | execution∈{claimed,in_progress,blocked}；先认证并校验 owner/状态，再核验交付证据：`delivery_mode=git` 核验 commit（多仓库工作区自动在 Session 所在仓库校验，`commit_repo` 可显式改指），`delivery_mode=local` 登记逐文件 SHA256 且不要求 commit；证据齐全、worktree 受信 | `insufficient_work_evidence`、`not_task_owner`、`invalid_transition`、`repository_selection_required`、`repository_not_found`、`repository_owned_by_another_room`、`invalid_commit_hash`、`invalid_delivery_mode`、`delivery_mode_conflict`、`invalid_commit_repo` | 非 owner 在 commit 核验前即 403，不写 `commit_unverified` 事件；owner 的 commit 校验失败先写审计：未关联/仓库不可用/被其它 Room 拥有返回 409，无效 SHA 返回 400（details 带 `searched_worktree`、`repositories_available`、`repositories_excluded` 与 `required_action`）；该拒绝审计在独立事务中先落库再抛出，所以返回体里的 `event_id` 一定查得到（带 `request_id` 的重试也一样，每次拒绝留下各自的 `work.commit_unverified` 事件，不会因幂等事务回滚而凭空消失）；local 交付把 `delivery_mode=local`、`delivery_verified=local_only` 与逐文件哈希写入报告与 `work.reported`；成功后释放任务租约、进度 100 |
 | 待验收 → 已退回 | `review_submit verdict=changes_requested` | 独立身份（≠任何提交工作报告的身份） | awaiting_review | `invalid_transition`、`reviewer_not_independent`、`reviewer_independence_unprovable` | execution 回 in_progress、保留 changes_requested；独立性按 `work_reports` 的提交身份集合判定，owner 只是当前持有者、不是作者——owner 为空或查不到时一律拒绝而非默认「独立」；无任何工作报告、或某条报告的 Session 已无法定位到软件身份（`member_id` 为空且 `agent_key` 为空）时，同样报 `reviewer_independence_unprovable` 并给出 `required_action`，因为无法证明独立就不该记录为已独立 |
 | 待验收 → 待集成 | `review_submit verdict=approved` | 独立身份 | awaiting_review；逐条验收标准 passed | `acceptance_criteria_not_satisfied` | verification=approved |
 | 待集成 → 已完成/集成失败 | `integration_submit` | **集成者本人凭据**；无凭据时必须是已认证管理端（REST 与 release/assign/update/handoff 共用 `_require_management` 门禁） | verification=approved | `management_auth_required`、`task_not_ready_for_integration`、`task_already_integrated`、`integration_tests_failed` | integration=done/failed；done 要求测试全过。集成携带的 commit 只有与已批准 Work Report 已校验过的 commit 一致时才算系统证据（`commit_verified:true`），否则明确记为调用方自报（`commit_self_reported:true`），任务历史不再把它渲染成“已采集”的 Git 证据 |
@@ -675,7 +801,7 @@ Bridge 的「自动补 `request_id`」名单必须覆盖所有可重放的写入
 
 `submit` 的 Session 生命周期是「谁开谁关」：命令在证据校验通过后才 `agents/join`，之后的**任何**失败（任务编号解析不到、认领失败、Work Report 被拒、进程被中断）都会先关闭它自己打开的那个 Session 再把原错误抛出，因此反复失败的提交不会在 Room 里堆出一串仍持有心跳甚至任务的僵尸 Session；只有显式 `--keep-session` 才保留连接。清理阶段的关闭失败只向 stderr 打一行告警（此时原始退出码与原始错误更重要），不会被当成成功。`agentchatroom logs` 与管理端运行状态面板共用 `runtime_log.tail_text_lines`：从文件末尾按固定块反向扫描，只付「真正要显示的那几行」的代价（默认最多回扫 8 MiB，超出即在输出边界处如实标注 `log.truncated`），不再把整个 `server.log` 读进内存；`--follow` 先打印窗口再从文件末尾续读，服务进程退出（`server.pid` 消失）即返回。日志本身仍然全文可读，不因为限长而截断内容。
 
-输入体量上限：消息正文与任务文本（title/description/单条验收标准）分别受 `coordination.message_max_body_length`（默认 65536）与 `coordination.task_text_max_length`（默认 32768）约束，超限提交被结构化拒绝（`message_body_too_long` / `task_text_too_long`，错误携带上限值），避免超大体量 payload 进入追加式事件流；两个上限都可经 TOML 或环境变量（`AGENTCHATROOM_MESSAGE_MAX_BODY_LENGTH` / `AGENTCHATROOM_TASK_TEXT_MAX_LENGTH`）覆盖且必须为正数。列表型输入与项目文档同样有界：`coordination.list_input_max_count`（默认 100，`AGENTCHATROOM_LIST_INPUT_MAX_COUNT`）限制任务验收标准条数、`depends_on` 条数、消息 `mentions`/`files` 条数、work_report 与 integration 的 `tests` 条数、知识资产 `tags`/`source_event_ids` 与 review `criteria` 条数、`leases/check` 请求的 `paths` 条数、任务交接的 `completed_items`/`pending_items`/`files`/`risks` 条数，超限返回 `list_input_too_long`（422）；这些检查都在开启写事务之前完成，所以超大列表既不会进入 append-only 事件，也不会让一次只读冲突检查长时间持有写连接；tests 条目仅接受 `command`/`exit_code`/`notes` 三键，`notes` 受 `test_entry_notes_max_length`（默认 4000）约束，非法形状返回 `invalid_test_evidence`（422）。验收证据同样有界且同形：任务评审 `criteria` 与知识评审 `criteria` 共用一个条目形状校验——`criterion` 必须非空、`status` 只能是 `passed` 或 `failed`、条目必须是对象，否则返回 `invalid_review_criteria`（422）；`integration_submit` 的 `files` 也受 `list_input_max_count` 约束（超限 `list_input_too_long`，422）。这些上限与形状检查都在开启写事务之前完成，被拒的输入不会留下半个 `review.submitted`/`integration.submitted` 事件，也不会在 `reviews`/`task_integrations` 里落行。项目文档 `content` 总字节受 `project_document_max_bytes`（默认 262144，`AGENTCHATROOM_PROJECT_DOCUMENT_MAX_BYTES`）约束，超限返回 `project_document_too_large`（422）而非无界写入 SQLite。**项目文档写入是管理操作**：binding 文档会被逐字注入每个 Agent 的任务响应，所以`upsert_project_document` 与 `archive_project_document` 必须携带`management_authorized`（管理会话通过时可不带 Agent 凭据，因为控制台本身没有 Agent Session），否则返回 `management_auth_required`（与 `task_release` 等共用同一辅助，状态码 401）。MCP 工具 `project_document_upsert` 不再声称可写，直接返回同一拒绝与 `required_action`——对无权调用方说「可能的个 kind 错了」会提示这个面存在且可以去尝试别的代码。事件 `document.created` / `document.updated` / `document.archived` 现在都带`actor_session_id`，`created_by` 不再为 NULL，审计可归责到具体身份。**写入还带乐观锁**：`expected_version` 与当前版本不符时返回`project_document_modified_concurrently`（409，details 带两个版本号）而非静默覆盖并发写入。任务意图 `raw_description` 复用 `task_text_max_length`。任务依赖门槛要求依赖同时 `verification_status=approved` 且 `integration_status=done` 才解除阻塞（否则 `task_dependencies_incomplete`）；这道门是共享领域判定，三个进入工作的入口都走它：`task_claim`、指派受理 `task_acknowledge(response=accepted)`、交接受理 `task_handoff_acknowledge(response=accepted)`——依赖未完成时，改用“指派→受理”或“交接→受理”同样不能把任务带进 `claimed`，owner 与状态保持不变。指派受理要拿走**别人正在执行**的任务，走的必须与 `task_claim` 同一套判定：同一软件身份（`_same_agent_identity`）、任务处于退回重做的 `in_progress + changes_requested`、并且有证据表明原 owner 已不在（心跳窗口 + 真实活动时间 + transport 存活状态，`left_at` 本身不算证据）。跨软件身份直接 `task_reclaim_forbidden`（403），原 owner 仍在线时 `task_owner_session_connected`（409，`required_action=task_claim(takeover=true)_by_owner_identity`）；判定通过时，离职 owner 绑定该任务的租约在同一事务内随任务一起转移，`task.assignment_acknowledged` 事件带 `reclaimed_from_session_id` 与 `transferred_lease_ids`，新 owner 不会在自己的文件范围上被 `lease_conflict` 卡到 TTL 过期。依赖本身也必须还有可能被满足：`create_task` 与 `task_update(depends_on=…)` 在接线阶段就拒绝指向已取消任务的依赖（`invalid_dependency_status`，错误里带上依赖的任务号、状态与 `required_action=drop_the_cancelled_dependency_or_pick_another`），因为 `cancelled` 是终态、永远不会变成 `approved + done`，否则新任务要等到有人认领时才发现被永久堵死。依赖图还必须无环，且这道检查与接线共用一处判定：`create_task` 与 `task_update(depends_on=…)` 都拒绝自依赖与递归环（`task_dependency_cycle`，错误带 `required_action`）——环是逐条边写进去的，先建 A 依赖 B、再把 A 指回 B 就能成环，而环内任务的依赖阻塞查询对**所有**成员永远无法满足，等发现时只能靠猜出完整 `depends_on` 从外部重写。`task_define_from_intake` 委派 `create_task`，因此同样受检。存量的成环任务用 `list_dependency_cycles` 只读列出（返回 `cycles` 与 `cycle_task_count`，逐条带任务号与 `required_action`），该报告不改依赖、不重写事件。任务意向（intake）的状态机只在已声明的转移上前进：`pending → accepted|declined|blocked|cancelled`，`accepted → pending|defining|blocked|cancelled`，`defining → defined`，`defined` 与 `cancelled` 是终态；撤销由 `task_intake_cancel`（MCP 与 `POST /task-intakes/{id}/cancel`）写入：它与改派同权，要求目标 Session 凭据或已认证管理端，重复撤销幂等且不产生第二条事件，`defined` 的意向必须走正式任务取消；`defining` 只是 `task_define_from_intake` 在同一写事务内用于抢占定义权的瞬时状态，事务外不可见。把已受理的意向改派给别的 Agent 就是这条声明转移（`accepted → pending`），`task.intake_reassigned` 事件同时带上 `previous_status` 与新目标。每一条意向状态写入都带先前状态谓词并校验影响行数：行在被读到之后又被别人改过时返回 `task_modified_concurrently`（409）并且整笔事务回滚，不会静默覆盖已受理或已定义的结果。工作证据未核验事件为 `work.commit_unverified`（`work.*` 前缀；历史 `work_report.commit_unverified` 仍被 `history_detail_kind` 识别）。**服务端 git 证据只从服务端登记并验证过的 root 采集。** `register_workspace` 记录该路径的来源（`agentchatroom_evidence_source`）：本地 MCP 分支先用 checkout 解析 Project 并校验 scope，REST `POST /workspaces` 在管理鉴权之后，两者都是服务端可信来源；HTTP 远程 `room_join` 的 `workspace_path` 来自请求体，只能记为 `client_asserted`。`submit_work_report` 只对 `server_verified` 的 root 执行 `git -C <path>`；`client_asserted` 的 root 不读 git，报告照常受理但记为无服务端证据（`reason=workspace_evidence_untrusted`），此时上报的 `commit_hash` 无法被服务端核验，会写 `work.commit_unverified` 并返回 `invalid_commit_hash`。原因：远程注册的 `local_path` 与上报 worktree 都由调用方提供，containment 校验只能证明「调用方没离开自己指定的目录」，而那个目录正是它自己选的——此前持有效 Agent Token 的客户端可把任意服务端本地仓库登记为自己的 workspace root，再由 work_report 把该仓的 branch/HEAD/脏文件列表发布进 Room。缺省方向是「未验证」：老行（没有这个键）与被改过的 metadata 一律按 `client_asserted` 处理，否则恰好会把这张卡要治的远程登记全部保留下来。该键由服务端写入，调用方自带同名字段返回 422 `reserved_workspace_metadata_key`，否则边界形同自设；`work.commit_unverified` 事件对未验证 root 也不再回显该路径，以免把要保护的路径本身重新发布出去。工作区路径拒绝控制字符、UNC/远程路径与相对路径（`invalid_workspace`）：`register_workspace` 的 `local_path`/`worktree` 与 `room_join`/`join_room` 的 Session `worktree`、`branch` 走同一守卫，越界直接结构化拒绝而不是原样入库；`branch` 含控制字符返回 `invalid_agent`。`hosts` 表没有项目作用域，一行由整个 Room 的所有项目共用，所以 `register_workspace` 命中已存在的 host 行时只刷新 `last_seen_at`，不改写它的 `name`/`metadata`——否则任何一个项目（包括任何能调用 `room_bootstrap` 的 Agent）都能改掉别的项目在 `list_workspaces` 里直接展示的主机名。需要改名的是 Room 级变更，只有通过管理鉴权的 `POST /api/v1/projects/{id}/workspaces` 才会带上 `host_updates_allowed` 真正执行；被拒绝的改名将体现在事件的 `host_rename_refused` 上，调用方不会把静默的无操作误读成成功。永久删除项目时的清理集合由领域层 `checkout_cleanup_scope` 决定，只包含项目根以及规范化后仍位于项目根之内的绝对本地 Session worktree，历史遗留的外部路径或相对路径一律不触达（不会去 stat/unlink 他人仓库的 `AGENTS.md`）；`logical_path` 全平台保留大小写、比较用 casefold；时间戳同样固定宽度：`iso_now` 统一输出固定 6 位小数的 UTC 形式（无小数部分时不再省略分秒字段），所以多个列表的 `ORDER BY created_at` 文本排序与真实时间顺序一致（旧格式与新格式混排时，后发生的时刻在字符串比较中会排在前面）；`parse_time` 两种写法都接受，旧数据继续可读。截止时间与创建时间共用同一格式（`format_instant`），不再各自调 `isoformat`。租约模式比较同样折叠大小写：`patterns_overlap` 与 `_pattern_covers` 都先casefold 再比较，但**存储保留调用方的大小写**（Room 中看到的仍是原样）——Windows 与 macOS 的文件系统本身不区分大小写，对同一个文件报两种拼法的两个 Agent 不应各自持有互斥的专属租约。PostgreSQL 存储类型也一致收敛：`REAL` 在 PG 里是 float4（约七位有效数字），统计会吞掉它存的子秒部分，直接影响管理会话过期比较，因此 `postgres_script` 把这两列放大为 `DOUBLE PRECISION`；`join_room` 只在同时满足“同 client 且该项目内没有其他活动成员”和“无主 Session 的 `agent_key` 与本身份的规范化 software key 一致”时才采纳该无主 Session，否则保持 `member_id IS NULL` 等显式合并；真正发生身份改写时 `agent.joined` 事件带 `adopted_sessions`（逐条含 `session_id`、改写前后的 `member_id` 与 `agent_key`），不静默 UPDATE；`room_sync` 单写连接完成心跳+游标且空同步不二次写事务；快照 `reports`/`reviews`/`acknowledgements` 按 `snapshot_recent_limit`（默认 200）返回并附 `totals` 与 `page_info`（每类含 `returned`/`total`/`has_more`/`has_more_newer`/`next`/`before`）。游标格式为 `created_at|id`（acknowledgements 为 `created_at|event_id|session_id`，`event_id` 为项目内 `project_seq`，SQL 比较同口径），`created_at` 并列时用主键消歧。`has_more`/`has_more_newer` 按当前页边界行做真实存在性探测（不是 `total>页长`、也不是 `bool(rows)`），末页或最新页不会给出虚假续页游标；`*_after` 取回的更新页同样规范化为最新在前并做同口径探测，页内行永不计为续页，`next` 从任一方向的页面继续向更旧翻页且不与当前页重叠，`before` 始终是取更新页的高水位游标。跨页消费：把 `page_info.*.next` 作为 REST `GET /snapshot?reports_before=…`（及 `reviews_before` / `acknowledgements_before`）取更旧一页；把 `page_info.*.before` 作为对应 `*_after` 取更新一页；同一方向同时传 before/after 或游标格式非法返回 422 `invalid_page_cursor`。游标的**每一段**都按它实际参与比较的口径校验，而不只数段数与是否非空：`created_at` 必须是可解析的 ISO 时刻，`event_id` 必须是非负十进制整数，`id` / `session_id` 必须是不超过 64 字符、不含空白与控制字符的标识符（查询串本身另受 256 字符上限）。此前 acknowledgement 游标的 `event_id` 段只查了“非空”，于是 `<ts>|x|y` 顺利通过校验后在投影里 `int()` 抛出 ValueError——README 承诺的 422 `invalid_page_cursor` 实际变成了 500。查询串超长同样按 422 拒绝，而不是逐段遍历一个无界字符串。
+输入体量上限：消息正文与任务文本（title/description/单条验收标准）分别受 `coordination.message_max_body_length`（默认 65536）与 `coordination.task_text_max_length`（默认 32768）约束，超限提交被结构化拒绝（`message_body_too_long` / `task_text_too_long`，错误携带上限值），避免超大体量 payload 进入追加式事件流；两个上限都可经 TOML 或环境变量（`AGENTCHATROOM_MESSAGE_MAX_BODY_LENGTH` / `AGENTCHATROOM_TASK_TEXT_MAX_LENGTH`）覆盖且必须为正数。列表型输入与项目文档同样有界：`coordination.list_input_max_count`（默认 100，`AGENTCHATROOM_LIST_INPUT_MAX_COUNT`）限制任务验收标准条数、`depends_on` 条数、消息 `mentions`/`files` 条数、work_report 与 integration 的 `tests` 条数、知识资产 `tags`/`source_event_ids` 与 review `criteria` 条数、`leases/check` 请求的 `paths` 条数、任务交接的 `completed_items`/`pending_items`/`files`/`risks` 条数，超限返回 `list_input_too_long`（422）；这些检查都在开启写事务之前完成，所以超大列表既不会进入 append-only 事件，也不会让一次只读冲突检查长时间持有写连接；tests 条目仅接受 `command`/`exit_code`/`notes` 三键，`notes` 受 `test_entry_notes_max_length`（默认 4000）约束，非法形状返回 `invalid_test_evidence`（422）。验收证据同样有界且同形：任务评审 `criteria` 与知识评审 `criteria` 共用一个条目形状校验——`criterion` 必须非空、`status` 只能是 `passed` 或 `failed`、条目必须是对象，否则返回 `invalid_review_criteria`（422）；`integration_submit` 的 `files` 也受 `list_input_max_count` 约束（超限 `list_input_too_long`，422）。这些上限与形状检查都在开启写事务之前完成，被拒的输入不会留下半个 `review.submitted`/`integration.submitted` 事件，也不会在 `reviews`/`task_integrations` 里落行。项目文档 `content` 总字节受 `project_document_max_bytes`（默认 262144，`AGENTCHATROOM_PROJECT_DOCUMENT_MAX_BYTES`）约束，超限返回 `project_document_too_large`（422）而非无界写入 SQLite。**项目文档写入是管理操作**：binding 文档会被逐字注入每个 Agent 的任务响应，所以`upsert_project_document` 与 `archive_project_document` 必须携带`management_authorized`（管理会话通过时可不带 Agent 凭据，因为控制台本身没有 Agent Session），否则返回 `management_auth_required`（与 `task_release` 等共用同一辅助，状态码 401）。MCP 工具 `project_document_upsert` 不再声称可写，直接返回同一拒绝与 `required_action`——对无权调用方说「可能的个 kind 错了」会提示这个面存在且可以去尝试别的代码。事件 `document.created` / `document.updated` / `document.archived` 现在都带`actor_session_id`，`created_by` 不再为 NULL，审计可归责到具体身份。**写入还带乐观锁**：`expected_version` 与当前版本不符时返回`project_document_modified_concurrently`（409，details 带两个版本号）而非静默覆盖并发写入。任务意图 `raw_description` 复用 `task_text_max_length`。任务依赖门槛要求依赖同时 `verification_status=approved` 且 `integration_status=done` 才解除阻塞（否则 `task_dependencies_incomplete`）；这道门是共享领域判定，三个进入工作的入口都走它：`task_claim`、指派受理 `task_acknowledge(response=accepted)`、交接受理 `task_handoff_acknowledge(response=accepted)`——依赖未完成时，改用“指派→受理”或“交接→受理”同样不能把任务带进 `claimed`，owner 与状态保持不变。指派受理要拿走**别人正在执行**的任务，走的必须与 `task_claim` 同一套判定：同一软件身份（`_same_agent_identity`）、任务处于退回重做的 `in_progress + changes_requested`、并且有证据表明原 owner 已不在（心跳窗口 + 真实活动时间 + transport 存活状态，`left_at` 本身不算证据）。跨软件身份直接 `task_reclaim_forbidden`（403），原 owner 仍在线时 `task_owner_session_connected`（409，`required_action=task_claim(takeover=true)_by_owner_identity`）；判定通过时，离职 owner 绑定该任务的租约在同一事务内随任务一起转移，`task.assignment_acknowledged` 事件带 `reclaimed_from_session_id` 与 `transferred_lease_ids`，新 owner 不会在自己的文件范围上被 `lease_conflict` 卡到 TTL 过期。依赖本身也必须还有可能被满足：`create_task` 与 `task_update(depends_on=…)` 在接线阶段就拒绝指向已取消任务的依赖（`invalid_dependency_status`，错误里带上依赖的任务号、状态与 `required_action=drop_the_cancelled_dependency_or_pick_another`），因为 `cancelled` 是终态、永远不会变成 `approved + done`，否则新任务要等到有人认领时才发现被永久堵死。依赖图还必须无环，且这道检查与接线共用一处判定：`create_task` 与 `task_update(depends_on=…)` 都拒绝自依赖与递归环（`task_dependency_cycle`，错误带 `required_action`）——环是逐条边写进去的，先建 A 依赖 B、再把 A 指回 B 就能成环，而环内任务的依赖阻塞查询对**所有**成员永远无法满足，等发现时只能靠猜出完整 `depends_on` 从外部重写。`task_define_from_intake` 委派 `create_task`，因此同样受检。存量的成环任务用 `list_dependency_cycles` 只读列出（返回 `cycles` 与 `cycle_task_count`，逐条带任务号与 `required_action`），该报告不改依赖、不重写事件。任务意向（intake）的状态机只在已声明的转移上前进：`pending → accepted|declined|blocked|cancelled`，`accepted → pending|defining|blocked|cancelled`，`defining → defined`，`defined` 与 `cancelled` 是终态；撤销由 `task_intake_cancel`（MCP 与 `POST /task-intakes/{id}/cancel`）写入：它与改派同权，要求目标 Session 凭据或已认证管理端，重复撤销幂等且不产生第二条事件，`defined` 的意向必须走正式任务取消；`defining` 只是 `task_define_from_intake` 在同一写事务内用于抢占定义权的瞬时状态，事务外不可见。把已受理的意向改派给别的 Agent 就是这条声明转移（`accepted → pending`），`task.intake_reassigned` 事件同时带上 `previous_status` 与新目标。每一条意向状态写入都带先前状态谓词并校验影响行数：行在被读到之后又被别人改过时返回 `task_modified_concurrently`（409）并且整笔事务回滚，不会静默覆盖已受理或已定义的结果。工作证据未核验事件为 `work.commit_unverified`（`work.*` 前缀；历史 `work_report.commit_unverified` 仍被 `history_detail_kind` 识别）。**服务端 git 证据只从服务端登记并验证过的 root 采集。** `register_workspace` 记录该路径的来源（`agentchatroom_evidence_source`）：本地 MCP 分支先用 checkout 解析 Project 并校验 scope，REST `POST /workspaces` 在管理鉴权之后，两者都是服务端可信来源；HTTP 远程 `room_join` 的 `workspace_path` 来自请求体，只能记为 `client_asserted`。`submit_work_report` 只对 `server_verified` 的 root 执行 `git -C <path>`；`client_asserted` 的 root 不读 git，报告照常受理但记为无服务端证据（`reason=workspace_evidence_untrusted`），此时上报的 `commit_hash` 无法被服务端核验，会写 `work.commit_unverified` 并返回 `invalid_commit_hash`。原因：远程注册的 `local_path` 与上报 worktree 都由调用方提供，containment 校验只能证明「调用方没离开自己指定的目录」，而那个目录正是它自己选的——此前持有效 Agent Token 的客户端可把任意服务端本地仓库登记为自己的 workspace root，再由 work_report 把该仓的 branch/HEAD/脏文件列表发布进 Room。缺省方向是「未验证」：老行（没有这个键）与被改过的 metadata 一律按 `client_asserted` 处理，否则恰好会把这张卡要治的远程登记全部保留下来。该键由服务端写入，调用方自带同名字段返回 422 `reserved_workspace_metadata_key`，否则边界形同自设；`work.commit_unverified` 事件对未验证 root 也不再回显该路径，以免把要保护的路径本身重新发布出去。工作区路径拒绝控制字符、UNC/远程路径与相对路径（`invalid_workspace`）：`register_workspace` 的 `local_path`/`worktree` 与 `room_join`/`join_room` 的 Session `worktree`、`branch` 走同一守卫，越界直接结构化拒绝而不是原样入库；`branch` 含控制字符返回 `invalid_agent`。`hosts` 表没有项目作用域，一行由整个 Room 的所有项目共用，所以 `register_workspace` 命中已存在的 host 行时只刷新 `last_seen_at`，不改写它的 `name`/`metadata`——否则任何一个项目（包括任何能调用 `room_bootstrap` 的 Agent）都能改掉别的项目在 `list_workspaces` 里直接展示的主机名。需要改名的是 Room 级变更，只有通过管理鉴权的 `POST /api/v1/projects/{id}/workspaces` 才会带上 `host_updates_allowed` 真正执行；被拒绝的改名将体现在事件的 `host_rename_refused` 上，调用方不会把静默的无操作误读成成功。项目级管理操作在路由层显式要求管理授权（#373）：归档/永久删除 `DELETE /api/v1/projects/{id}`、改名/设置 `PATCH /api/v1/projects/{id}`、仓库关联 `PUT /api/v1/projects/{id}/repository` 都先过 `_require_management`（无管理凭据 401 `management_auth_required`），与全局管理中间件构成双层防护——即使某条路径未来被中间件豁免，最破坏性的项目操作也不失去自己的权限声明。永久删除项目时的清理集合由领域层 `checkout_cleanup_scope` 决定，只包含项目根以及规范化后仍位于项目根之内的绝对本地 Session worktree，历史遗留的外部路径或相对路径一律不触达（不会去 stat/unlink 他人仓库的 `AGENTS.md`）；`logical_path` 全平台保留大小写、比较用 casefold；时间戳同样固定宽度：`iso_now` 统一输出固定 6 位小数的 UTC 形式（无小数部分时不再省略分秒字段），所以多个列表的 `ORDER BY created_at` 文本排序与真实时间顺序一致（旧格式与新格式混排时，后发生的时刻在字符串比较中会排在前面）；`parse_time` 两种写法都接受，旧数据继续可读。截止时间与创建时间共用同一格式（`format_instant`），不再各自调 `isoformat`。租约模式比较同样折叠大小写：`patterns_overlap` 与 `_pattern_covers` 都先casefold 再比较，但**存储保留调用方的大小写**（Room 中看到的仍是原样）——Windows 与 macOS 的文件系统本身不区分大小写，对同一个文件报两种拼法的两个 Agent 不应各自持有互斥的专属租约。PostgreSQL 存储类型也一致收敛：`REAL` 在 PG 里是 float4（约七位有效数字），统计会吞掉它存的子秒部分，直接影响管理会话过期比较，因此 `postgres_script` 把这两列放大为 `DOUBLE PRECISION`；`join_room` 只在同时满足“同 client 且该项目内没有其他活动成员”和“无主 Session 的 `agent_key` 与本身份的规范化 software key 一致”时才采纳该无主 Session，否则保持 `member_id IS NULL` 等显式合并；真正发生身份改写时 `agent.joined` 事件带 `adopted_sessions`（逐条含 `session_id`、改写前后的 `member_id` 与 `agent_key`），不静默 UPDATE；`room_sync` 单写连接完成心跳+游标且空同步不二次写事务；快照 `reports`/`reviews`/`acknowledgements` 按 `snapshot_recent_limit`（默认 200）返回并附 `totals` 与 `page_info`（每类含 `returned`/`total`/`has_more`/`has_more_newer`/`next`/`before`）。游标格式为 `created_at|id`（acknowledgements 为 `created_at|event_id|session_id`，`event_id` 为项目内 `project_seq`，SQL 比较同口径），`created_at` 并列时用主键消歧。`has_more`/`has_more_newer` 按当前页边界行做真实存在性探测（不是 `total>页长`、也不是 `bool(rows)`），末页或最新页不会给出虚假续页游标；`*_after` 取回的更新页同样规范化为最新在前并做同口径探测，页内行永不计为续页，`next` 从任一方向的页面继续向更旧翻页且不与当前页重叠，`before` 始终是取更新页的高水位游标。跨页消费：把 `page_info.*.next` 作为 REST `GET /snapshot?reports_before=…`（及 `reviews_before` / `acknowledgements_before`）取更旧一页；把 `page_info.*.before` 作为对应 `*_after` 取更新一页；同一方向同时传 before/after 或游标格式非法返回 422 `invalid_page_cursor`。游标的**每一段**都按它实际参与比较的口径校验，而不只数段数与是否非空：`created_at` 必须是可解析的 ISO 时刻，`event_id` 必须是非负十进制整数，`id` / `session_id` 必须是不超过 64 字符、不含空白与控制字符的标识符（查询串本身另受 256 字符上限）。此前 acknowledgement 游标的 `event_id` 段只查了“非空”，于是 `<ts>|x|y` 顺利通过校验后在投影里 `int()` 抛出 ValueError——README 承诺的 422 `invalid_page_cursor` 实际变成了 500。查询串超长同样按 422 拒绝，而不是逐段遍历一个无界字符串。
 
 MCP 的 `work_report` 和 `integration_submit` 接收 `tests[].exit_code` 为 JSON 整数；若客户端把这个嵌套字段送成 JSON 字符串中的整数字面量（例如 `"0"`、`"-1"`），MCP 适配层按工具 schema 转成整数后再进入领域服务，事件与数据库仍保存 JSON 数字。`"0.0"`、`"1e0"`、非数字字符串及缺失测试证据不会被当作整数。REST、CLI 和领域服务的整数契约不变；升级服务端后，客户端重连 MCP 才会使用新的适配层。**所有整数型入参都拒布尔，不只是 `exit_code`。** JSON `true`/`false` 到达领域层就是 Python bool，而 bool 是 int 子类，所以 `int(x or 0)` 会把 `false` 读成 0、`true` 读成 1，`1<= True <= 上限` 也照样通过。分页参数（`after`/`before`/`cursor`/`limit`）经 `require_int_or_default` 校验——旧写法是 `int(after or 0)`；`ttl_seconds` 与 `expires_in_seconds`/`extend_by_seconds` 同样走校验，**因为布尔 TTL 会静默变成 1 秒**：Agent 以为持有一份长租约，其他写入方却可以立刻拿走。`priority`/`progress_percent` 走 `require_int_field`，测试证据走 `is_strict_int`——三个判据同源，REST / MCP / CLI 对「什么是整数」不会各说一套。
 
@@ -760,7 +886,13 @@ Agent Session Token 校验与 `last_used_at` 更新是分开的：校验走只�
 
 已登记的 Workspace 路径是**身份键**，不是展示字符串：`register_workspace` 把 `local_path` 经 `canonical_workspace_key` 归一（`expanduser` + `resolve` + 分隔符折叠 + `normcase`）后入库，因此同一 checkout 只要写成大小写不同、分隔符混用或尾部带不带斜杠，就只会落到**同一行**——否则 Room 里会出现重复工作区，Session 各自绑到不同行，`_trusted_worktree` 每次拿不同的根校验自报路径，采到的 Git 证据便无法对应稳定锚点。调用方手写的原始字符串保留在 `display_path` 列（由 `SCHEMA_VERSION` 26 的迁移引入），Web/CLI 照旧可读。`worktree` 列不参与唯一键且每次比较前都重新 resolve，所以保留调用方的原输。
 
-Agent 自报的 `worktree` 不会被服务盲目信任。Work Report 采集 Git 证据前必须有已登记 Workspace，路径只能是该 Workspace 的 `local_path` 或其子目录，上报的 `commit_hash` 必须能在该 worktree 内解析；否则拒绝，不会把伪造路径或伪造 commit 写成事实。
+Agent 自报的 `worktree` 不会被服务盲目信任。Work Report 采集 Git 证据前必须有已登记 Workspace，路径只能是该 Workspace 的 `local_path` 或其子目录，上报的 `commit_hash` 必须能在该 worktree 内解析；否则拒绝，不会把伪造路径或伪造 commit 写成事实。显式 `commit_repo` 不放宽这条边界：它必须是项目根相对路径、位于本 Session 已登记 Workspace 内、经解析后仍是项目内真实目录、且 Git 确认它是工作树根；绝对路径、盘符、UNC、`..` 与符号链接穿越在解析前或用解析后包含检查拒绝。客户端自报的 Workspace 不会在服务端对 `commit_repo` 运行 Git。
+
+`delivery_mode=local` 只登记本 Session 已登记 Workspace 内的文件证据（存在性、大小、SHA256，共享同一证据字节预算），不运行 Git、不要求 commit；Workspace 外的文件标为 `outside_workspace` 而不是被服务端顺手读取。它明确不适用于工作区内任何 Git 工作树内的文件：服务端沿文件路径向上探测 `.git`（含嵌套仓库与 `.git` 文件形式的 linked worktree），能提交的改动不能被降级成无 commit 的交付。local 只说明产物如何到达，不降低独立验收标准——评审仍可按任务要求补充 Git 证据。
+
+父工作区关联子仓库后，任务可以使用该工作区内同一仓库的独立 linked worktree（包括 `.git` 文件形式，有无 origin 均支持）。bootstrap 和工作区登记用同一已选仓库及 Git common directory 确认 contained worktree 归属；报告从实际任务 worktree 采集 HEAD、改动与文件哈希，无需先把任务提交合并到主工作树。同一工作区内的兄弟仓库或独立 clone 各自作为自己的证据源（#377）；它们不能替代主仓库的身份，已登记工作区外路径继续拒绝。
+
+历史本地路径 Project 不会自动猜选子仓库。工作区没有 Git 且尚未关联仓库时，带 SHA 的 Work Report 返回 `repository_selection_required`（409），操作为「项目设置 → 重新检查 Git 仓库 → 关联实际仓库 → 确认仓库选择」；父工作区和 Room 身份保持不变。已选仓库不可用返回 `repository_not_found`（409），要求重新检查；实际仓库中不存在的提交仍返回 `invalid_commit_hash`（400）。错误详情保留 `reported_commit_hash` 原始输入、`reason` 和审计事件编号；在服务端可信工作区下还会返回 `searched_worktree` 与 `repositories_available`（项目内有界扫描到的可用仓库相对路径、`repository_root`、`logical_path`、`remote`）、`repositories_excluded`（已被其它活动 Room 拥有的仓库及原因）以及 `required_action`，让执行方直接决定改用哪个 `commit_repo`、在哪个仓库重试或改走 `delivery_mode=local`，而不是反复试错；扫描受既有 `repository_scan_*` 配置约束。`commit_hash: unknown` 仅表示系统尚未验证的证据，不代表调用方传入了 unknown。关联结果由后端写入 checkout 登记，Agent 不得手改 `.agentchatroom/project.json`。
 
 采集 Git 证据时不使用 `text=True`。`text=True` 按**进程 locale** 解码，而 Windows 上那是控制台 ANSI 码页、并非 git 实际写出的 UTF-8：非 ASCII 分支名或路径会变成乱码写进不可改事件，而 `UnicodeDecodeError` 属于 `ValueError`，会绕过只捕获 `OSError`/`SubprocessError` 的处理，表现为 500。证据采集与 PostgreSQL 工具调用现统一经 `run_git_capture()` / 显式 `decode("utf-8", "replace")` 处理，git 失败降级为 `captured: false` 而不是中断报告。
 
@@ -1078,3 +1210,9 @@ git rev-list --all > ../commit-map-after.txt
 ## License
 
 本项目使用 MIT License，详见 `LICENSE`。
+
+### Review criterion diagnostics
+
+Review validation is unchanged: submitted criterion/status text is stripped at the ends, criterion keys match task text exactly, and duplicate submitted keys retain the last status. Approval requires every task criterion and every assessed status to be `passed`; extra passed entries and ordering retain their previous behavior. No NFC, full-width, case or internal whitespace normalization is applied.
+
+On `acceptance_criteria_not_satisfied`, the existing `expected`/`assessed` fields are supplemented with `unmatched_criteria` (submitted index and original text), `unassessed_criteria` (task criterion index and original text), and `not_passed_criteria` (effective status and criterion text; task index is null for an extra entry). Indices start at 1. `differences` provides diagnostic-only nearest expected text, both indices, and a zero-based first differing Unicode code point. These suggestions do not affect matching or approval. Task-phase, independent-reviewer and repository-evidence checks retain their separate errors. Failed validation creates no successful review event; retain the returned details for diagnosis.

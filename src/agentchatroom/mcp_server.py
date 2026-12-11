@@ -2692,6 +2692,23 @@ def task_update(
 
 
 @mcp.tool()
+def task_cancel(
+    project_id: str = "", task_id: str = "", session_id: str = "",
+    token: str = "", reason: str = "", request_id: str = "",
+) -> dict[str, Any]:
+    """Cancel an obsolete task with task:write and a reason; preserve its history."""
+    try:
+        _authorize_remote(project_id, "task:write")
+    except DomainError as error:
+        return {"ok": False, **error.as_dict()}
+    return _tool_result(
+        get_service().cancel_task, project_id, task_id,
+        session_id=session_id, token=token, reason=reason,
+        request_id=_mcp_request_id(request_id),
+    )
+
+
+@mcp.tool()
 def lease_acquire(
     project_id: str = "",
     session_id: str = "",
@@ -2762,9 +2779,17 @@ def work_report(
     tests: list[TestEvidence] | None = None,
     commit_hash: str = "",
     no_code_change_reason: str = "",
+    delivery_mode: str = "git",
+    commit_repo: str = "",
     request_id: str = "",
 ) -> dict[str, Any]:
-    """Submit test evidence plus changed files or an explicit no-code reason."""
+    """Submit test evidence plus changed files or an explicit no-code reason.
+
+    ``delivery_mode=local`` records a non-Git delivery (deploy trees, build
+    outputs, non-Git test directories) with per-file SHA256 evidence instead of
+    requiring a commit. ``commit_repo`` names another repository inside the
+    registered workspace whose commit proves the changed files.
+    """
     try:
         _authorize_remote(project_id, "task:write")
     except DomainError as error:
@@ -2780,6 +2805,8 @@ def work_report(
         tests=tests or [],
         commit_hash=commit_hash,
         no_code_change_reason=no_code_change_reason,
+        delivery_mode=delivery_mode,
+        commit_repo=commit_repo,
         request_id=_mcp_request_id(request_id),
     )
 

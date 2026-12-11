@@ -17,10 +17,11 @@ import subprocess
 import threading
 import time
 import uuid
+from bisect import bisect_right
 from contextlib import contextmanager
 from functools import wraps
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Iterable, Mapping
 
 from .config import Settings
@@ -97,6 +98,13 @@ TASK_TRANSITIONS = LEGACY_TASK_TRANSITIONS
 AGENT_STATUSES = {"online", "idle", "working", "blocked", "offline"}
 AGENT_ACTIVITY_PRIORITY = {"online": 0, "idle": 1, "working": 2, "blocked": 3}
 LEASE_MODES = {"readonly", "shared", "exclusive"}
+# How a work report's files reached the workspace. ``git`` keeps the historical
+# contract (a verifiable commit), while ``local`` is the explicit non-Git
+# channel for deploy trees, build outputs and test directories, which used to be
+# rejected by the same commit requirement that guards real commits (#376).
+DELIVERY_MODES = {"git", "local"}
+DEFAULT_DELIVERY_MODE = "git"
+COMMIT_HASH_PATTERN = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
 MESSAGE_KINDS = {"message", "decision", "blocker", "system"}
 MESSAGE_CHANNELS = {"public", "task", "review", "system"}
 REVIEW_VERDICTS = {"approved", "changes_requested"}
@@ -681,6 +689,60 @@ def normalize_evidence_path(value: Any) -> str:
     return "/".join(segments)
 
 
+def normalize_delivery_mode(value: Any) -> str:
+    """Fold an optional work-report delivery mode to the shared vocabulary.
+
+    ``git`` is the default so every existing caller keeps the historical
+    contract. An unknown value is refused instead of silently falling back: a
+    typo such as ``"artifact"`` must not make a commit requirement disappear.
+    """
+    text = str(value or "").strip().lower() or DEFAULT_DELIVERY_MODE
+    if text not in DELIVERY_MODES:
+        raise DomainError(
+            "invalid_delivery_mode",
+            "delivery_mode must be git or local",
+            status_code=422,
+            details={
+                "allowed": sorted(DELIVERY_MODES),
+                "field": "delivery_mode",
+                "value": str(value or "")[:64],
+                "required_action": "use_git_or_local_delivery_mode",
+            },
+        )
+    return text
+
+
+def normalize_commit_repo(value: Any) -> str:
+    """Normalise a project-relative repository path used as Git evidence.
+
+    The field names *which repository in the workspace* a commit belongs to; it
+    is never a filesystem path. Absolute paths, drive letters, UNC roots and
+    ``..`` are refused here, before any path is resolved, so a caller cannot
+    aim server-side Git outside the Project.
+    """
+    text = str(value or "").strip().replace("\\", "/")
+    if not text:
+        return ""
+    pure = PurePosixPath(text)
+    if (
+        PureWindowsPath(text).drive
+        or pure.is_absolute()
+        or ".." in pure.parts
+        or any(ord(char) < 0x20 or ord(char) == 0x7F for char in text)
+    ):
+        raise DomainError(
+            "invalid_commit_repo",
+            "commit_repo must be a repository path relative to the project root",
+            status_code=422,
+            details={
+                "field": "commit_repo",
+                "value": text[:256],
+                "required_action": "use_a_repository_path_relative_to_the_project_root",
+            },
+        )
+    return "/".join(part for part in pure.parts if part not in ("", "."))
+
+
 def lease_modes_conflict(left: str, right: str) -> bool:
     if "readonly" in {left, right}:
         return False
@@ -875,6 +937,25 @@ def run_git_capture(
         completed.stdout.decode("utf-8", "replace").strip(),
         completed.stderr.decode("utf-8", "replace").strip(),
     )
+
+
+def _same_git_repository(first: Path, second: Path) -> bool:
+    """Linked worktrees share a common Git directory, independent clones do not."""
+    identities = []
+    for worktree in (first, second):
+        code, common, _stderr = run_git_capture(
+            ["git", "-C", str(worktree), "rev-parse", "--git-common-dir"]
+        )
+        if code != 0 or not common:
+            return False
+        try:
+            path = Path(common)
+            if not path.is_absolute():
+                path = worktree / path
+            identities.append(os.path.normcase(str(path.resolve())))
+        except (OSError, ValueError, RuntimeError):
+            return False
+    return identities[0] == identities[1]
 
 
 def is_strict_int(value: Any) -> bool:
@@ -1089,6 +1170,42 @@ class AgentChatRoomService:
                 )
             assessed[criterion] = status
         return assessed
+
+    @staticmethod
+    def _review_criteria_diagnostics(expected, criteria, assessed):
+        """Explain an existing rejection without participating in validation."""
+        import difflib
+
+        unmatched = [{"submitted_index": i, "criterion": item["criterion"]}
+                     for i, item in enumerate(criteria, 1)
+                     if str(item["criterion"]).strip() not in expected]
+        missing = [{"criterion_index": i, "criterion": item}
+                   for i, item in enumerate(expected, 1) if item not in assessed]
+        failed = [{"criterion": item, "status": status,
+                   "criterion_index": expected.index(item) + 1 if item in expected else None}
+                  for item, status in assessed.items() if status != "passed"]
+        differences = []
+        for entry in unmatched:
+            supplied = entry["criterion"]
+            candidates = difflib.get_close_matches(str(supplied).strip(), expected, n=1, cutoff=0)
+            if not candidates:
+                continue
+            target = candidates[0]
+            left, right = str(supplied).strip(), target
+            offset = next((i for i, (a, b) in enumerate(zip(left, right)) if a != b),
+                          min(len(left), len(right)))
+            differences.append({
+                "submitted_index": entry["submitted_index"],
+                "expected_index": expected.index(target) + 1,
+                "submitted": supplied, "nearest_expected": target,
+                "first_difference_index": offset,
+                "submitted_codepoint": f"U+{ord(left[offset]):04X}" if offset < len(left) else "END",
+                "expected_codepoint": f"U+{ord(right[offset]):04X}" if offset < len(right) else "END",
+            })
+        return {"expected": expected, "assessed": assessed,
+                "matching": "submitted_strip_then_exact", "unmatched_criteria": unmatched,
+                "unassessed_criteria": missing, "not_passed_criteria": failed,
+                "differences": differences}
 
     def _validate_test_evidence_list(
         self, tests: Any, *, field: str = "tests"
@@ -2746,20 +2863,10 @@ class AgentChatRoomService:
             raise DomainError("project_registration_conflict", "Workspace registration belongs to another Room",
                               status_code=409, details={"required_action": "resolve_workspace_registration_conflict"})
         validate_project_coordination_instructions(root)
-        # Existing repository associations cannot be silently changed into a different repository.
+        # This is an explicit management selection, not an automatic scope repair.
+        # Containment, checkout ownership and scope collisions still apply when
+        # replacing an existing association or returning to the workspace root.
         old_selection = str(previous.get("repository_path") or "")
-        _old_remote, old_git_root, old_is_worktree = _project_git_info(root)
-        if not old_selection and old_is_worktree and (
-            old_git_root != git_root or logical != str(previous["logical_path"] or "")
-        ):
-            raise DomainError("repository_selection_conflict", "A Git-scoped Room cannot move to another repository or subproject",
-                              status_code=409, details={"required_action": "use_a_separate_room_for_another_repository"})
-        if old_selection and relative != old_selection:
-            raise DomainError("repository_selection_conflict", "This Room is already associated with another repository",
-                              status_code=409, details={"required_action": "use_a_separate_room_for_another_repository"})
-        if previous["git_remote"] and normalize_remote(previous["git_remote"]) != normalize_remote(remote):
-            raise DomainError("repository_selection_conflict", "Repository identity differs from the Room",
-                              status_code=409, details={"required_action": "use_a_separate_room_for_another_repository"})
         proposed = {**previous, "repository_path": relative, "git_remote": remote or None, "logical_path": logical}
         # Preflight ownership before touching files; recheck again in the final write transaction.
         with self.database.connect() as connection:
@@ -3930,12 +4037,53 @@ class AgentChatRoomService:
             management_authorized=management_authorized,
         )
 
+    def list_onboarding_members(self, project_id: str) -> list[dict[str, Any]]:
+        """Management roster of reusable software identities on this server."""
+        with self.database.connect() as connection:
+            self._require_project(connection, project_id)
+            rows = connection.execute(
+                """SELECT * FROM project_members
+                   WHERE status = 'active' AND kind = 'software_agent'
+                   ORDER BY updated_at DESC, id"""
+            ).fetchall()
+            # Prefer the target Project's row; its status is authoritative.
+            local = {
+                row["member_key"]: row
+                for row in connection.execute(
+                    "SELECT * FROM project_members WHERE project_id = ?", (project_id,)
+                ).fetchall()
+            }
+            identities: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                row = local.get(row["member_key"], row)
+                metadata = json_load(row["metadata_json"], {})
+                key = str(metadata.get("software_key") or "")
+                if (
+                    row["status"] != "active"
+                    or not metadata.get("managed_identity")
+                    or not key
+                    or not metadata.get("client")
+                ):
+                    continue
+                identities.setdefault(key, {
+                    "schema_version": PROJECT_MEMBER_SCHEMA_VERSION,
+                    "id": row["id"], "name": row["name"],
+                    "member_key": row["member_key"], "status": row["status"],
+                    "metadata": {
+                        "managed_identity": True, "software_key": key,
+                        "client": metadata["client"],
+                    },
+                    "in_project": row["project_id"] == project_id,
+                })
+            return sorted(identities.values(), key=lambda item: (item["name"].casefold(), item["member_key"]))
+
     def issue_agent_token(
         self,
         project_id: str,
         *,
         name: str,
         member_id: str | None = None,
+        source_member_id: str | None = None,
         permissions: list[str] | None = None,
         expires_in_seconds: int | None = None,
     ) -> dict[str, Any]:
@@ -3986,6 +4134,29 @@ class AgentChatRoomService:
         )
         with self.database.connect(write=True) as connection:
             self._require_project(connection, project_id)
+            if source_member_id:
+                if member_id:
+                    raise DomainError("invalid_agent_token", "Choose one member source")
+                source = connection.execute(
+                    "SELECT * FROM project_members WHERE id = ?", (source_member_id,)
+                ).fetchone()
+                metadata = json_load(source["metadata_json"], {}) if source else {}
+                if (
+                    source is None or source["status"] != "active"
+                    or source["kind"] != "software_agent"
+                    or not metadata.get("managed_identity")
+                    or not metadata.get("software_key") or not metadata.get("client")
+                ):
+                    raise DomainError("software_identity_inactive", "Select an active software identity", status_code=409)
+                linked, created = self._ensure_software_member(
+                    connection, project_id, software_key=metadata["software_key"],
+                    name=source["name"], client=metadata["client"],
+                )
+                member_id = linked["id"]
+                if created:
+                    self._emit(connection, project_id, "member.created", payload={
+                        "member": self._member_dict(linked), "source": "onboarding",
+                    })
             if member_id:
                 member = self._require_member(connection, project_id, member_id)
                 if member["status"] != "active":
@@ -4553,9 +4724,10 @@ Attach a workspace to a host, creating the host row if it is new.
         sanitized = dict(workspace_metadata)
         if selection:
             local_root = Path(local_path).expanduser().resolve()
-            if local_root.is_dir():
+            if server_verified and local_root.is_dir():
                 direct_scope = checkout_scope(local_root, repository_path="")
-                if direct_scope == stored_project_scope(project_for_workspace):
+                if (direct_scope == stored_project_scope(project_for_workspace) or
+                        self.matches_contained_project_worktree(project_for_workspace, local_root)):
                     selection = ""
             sanitized["repository_path"] = selection
         else:
@@ -6992,6 +7164,34 @@ Attach a workspace to a host, creating the host row if it is new.
             task = self._require_task(connection, project_id, task_id)
             return self._task_with_dependencies(connection, task)
 
+    def _latest_work_report(self, connection: Any, project_id: str, task_id: str) -> Any:
+        event = connection.execute(
+            "SELECT payload_json FROM events WHERE project_id=? AND task_id=? "
+            "AND event_type IN ('work.reported','work.report') ORDER BY id DESC LIMIT 1",
+            (project_id, task_id),
+        ).fetchone()
+        report_id = json_load(event["payload_json"], {}).get("report_id") if event else None
+        if not report_id:
+            return None
+        return connection.execute(
+            "SELECT * FROM work_reports WHERE id=? AND project_id=? AND task_id=?",
+            (report_id, project_id, task_id),
+        ).fetchone()
+
+    def get_task_evidence(self, project_id: str, task_id: str) -> dict[str, Any]:
+        """Bounded task evidence for adapters that cannot inspect local worktrees."""
+        with self.database.connect() as connection:
+            task = self.get_task(project_id, task_id)
+            reports = connection.execute(
+                "SELECT * FROM work_reports WHERE project_id=? AND task_id=? "
+                "ORDER BY created_at DESC,id DESC LIMIT ?",
+                (project_id, task_id, self.settings.snapshot_recent_limit),
+            ).fetchall()
+            latest = self._latest_work_report(connection, project_id, task_id)
+            return {"task": task, "reports": [self._work_report_dict(row) for row in reports],
+                    "latest_work_report_id": latest["id"] if latest else None,
+                    "latest_work_report": self._work_report_dict(latest) if latest else None}
+
     def get_task_with_documents(self, project_id: str, task_id: str) -> dict[str, Any]:
         """Task contract plus the current binding-document injection payload."""
         with self.database.connect() as connection:
@@ -7383,6 +7583,8 @@ Attach a workspace to a host, creating the host row if it is new.
         project_id: str,
         task_id: str,
         actor_session_id: str | None,
+        *,
+        all_task_leases: bool = False,
     ) -> dict[str, Any]:
         """Release active leases and cancel pending assignments/handoffs when
         a task is cancelled. Runs inside an open write transaction so the
@@ -7395,7 +7597,7 @@ Attach a workspace to a host, creating the host row if it is new.
         # carries no actor Session and keeps the documented whole-task sweep.
         actor_clause = ""
         lease_params: tuple[Any, ...] = (project_id, task_id)
-        if actor_session_id:
+        if actor_session_id and not all_task_leases:
             actor_clause = " AND session_id = ?"
             lease_params = (project_id, task_id, actor_session_id)
         active_leases = connection.execute(
@@ -8658,6 +8860,38 @@ Attach a workspace to a host, creating the host row if it is new.
                 "cursor": event_id,
             }
 
+    @idempotent_write("task.cancel")
+    def cancel_task(
+        self, project_id: str, task_id: str, *,
+        session_id: str = "", token: str = "", reason: str = "",
+        management_authorized: bool = False,
+    ) -> dict[str, Any]:
+        """Cancel an obsolete task with task:write, without taking ownership."""
+        if not reason.strip():
+            raise DomainError("cancellation_reason_required", "Provide a cancellation reason")
+        with self.database.connect(write=True) as connection:
+            if not management_authorized:
+                actor = self._authenticate(connection, project_id, session_id, token)
+                if actor["credential_id"]:
+                    credential = connection.execute(
+                        "SELECT * FROM agent_credentials WHERE id = ? AND project_id = ?",
+                        (actor["credential_id"], project_id),
+                    ).fetchone()
+                    if credential is None:
+                        raise DomainError("invalid_agent_token", "Credential no longer exists", status_code=401)
+                    _require_live_credential(credential)
+                    if "task:write" not in json_load(credential["permissions_json"], []):
+                        raise DomainError("agent_token_permission_forbidden", "Cancelling requires task:write", status_code=403)
+            task = self._require_task(connection, project_id, task_id)
+            if task["status"] == "cancelled":
+                return {"task": self._task_with_dependencies(connection, task)}
+            return self.update_task(
+                project_id, task_id, status="cancelled",
+                current_step=reason, session_id=session_id or None, token=token,
+                management_authorized=management_authorized,
+                _cancellation_authorized=True,
+            )
+
     @idempotent_write("task.update")
     def update_task(
         self,
@@ -8677,6 +8911,7 @@ Attach a workspace to a host, creating the host row if it is new.
         session_id: str | None = None,
         token: str | None = None,
         management_authorized: bool = False,
+        _cancellation_authorized: bool = False,
     ) -> dict[str, Any]:
         with self.database.connect(write=True) as connection:
             if session_id:
@@ -8686,7 +8921,13 @@ Attach a workspace to a host, creating the host row if it is new.
             # status=todo compatibility release below must never become an
             # unaudited way for another Session to release someone else's task.
             is_owner = bool(session_id) and task["owner_session_id"] == session_id
-            if session_id and task["owner_session_id"] not in {None, session_id}:
+            cancel_only = _cancellation_authorized and status == "cancelled" and all(
+                value is None for value in (
+                    title, description, acceptance_criteria, depends_on, priority,
+                    progress_percent, blocker_reason, next_step,
+                )
+            )
+            if session_id and task["owner_session_id"] not in {None, session_id} and not cancel_only:
                 raise DomainError("not_task_owner", "Only the task owner can update this task", status_code=403)
             if not session_id and not management_authorized:
                 raise _management_authorization_required("update this task")
@@ -8699,7 +8940,7 @@ Attach a workspace to a host, creating the host row if it is new.
             # A cancelled task must never be reopened through this method: it
             # is terminal, and the state machine below no longer offers the
             # edge that made a silent cancelled -> todo hop possible.
-            if is_cancelling and not (is_owner or management_authorized):
+            if is_cancelling and not (is_owner or management_authorized or cancel_only):
                 raise DomainError(
                     "management_auth_required",
                     "Cancelling a task requires the task owner's own credentials "
@@ -9016,7 +9257,8 @@ Attach a workspace to a host, creating the host row if it is new.
             cancellation_cleanup: dict[str, Any] | None = None
             if is_cancellation:
                 cancellation_cleanup = self._cancel_task_resources_locked(
-                    connection, project_id, task_id, session_id
+                    connection, project_id, task_id, session_id,
+                    all_task_leases=cancel_only,
                 )
             event_id = self._emit(
                 connection,
@@ -9036,7 +9278,10 @@ Attach a workspace to a host, creating the host row if it is new.
                     "changed_fields": changed_fields,
                     "blocker_reason": next_blocker_reason,
                     **(
-                        {"cancellation": cancellation_cleanup}
+                        {"cancellation": {
+                            **cancellation_cleanup,
+                            "reason": current_step.strip() if current_step is not None else "",
+                        }}
                         if cancellation_cleanup is not None
                         else {}
                     ),
@@ -9557,6 +9802,8 @@ Attach a workspace to a host, creating the host row if it is new.
         tests: list[dict[str, Any]],
         commit_hash: str = "",
         no_code_change_reason: str = "",
+        delivery_mode: str = DEFAULT_DELIVERY_MODE,
+        commit_repo: str = "",
     ) -> dict[str, Any]:
         clean_files = self._require_list_input_limit(
             "files",
@@ -9564,6 +9811,39 @@ Attach a workspace to a host, creating the host row if it is new.
             limit=int(getattr(self.settings, "list_input_max_count", 100)),
         )
         clean_no_code_reason = no_code_change_reason.strip()
+        delivery_mode = normalize_delivery_mode(delivery_mode)
+        clean_commit_repo = normalize_commit_repo(commit_repo)
+        if delivery_mode == "local" and (
+            commit_hash.strip() or clean_commit_repo
+        ):
+            # A local delivery explicitly says "there is no commit to verify".
+            # Carrying commit evidence at the same time would let the request
+            # describe two contradictory deliveries, and the report could no
+            # longer be read as either one.
+            raise DomainError(
+                "delivery_mode_conflict",
+                "delivery_mode=local records a non-Git delivery and cannot carry commit_hash or commit_repo",
+                status_code=422,
+                details={
+                    "delivery_mode": delivery_mode,
+                    "commit_hash_supplied": bool(commit_hash.strip()),
+                    "commit_repo": clean_commit_repo,
+                    "required_action": "omit_commit_evidence_for_local_delivery_or_use_delivery_mode_git",
+                },
+            )
+        if clean_commit_repo and not COMMIT_HASH_PATTERN.fullmatch(
+            commit_hash.strip()
+        ):
+            raise DomainError(
+                "work_report_commit_required",
+                "commit_repo names the repository whose commit proves the files, so a full structured commit SHA is required",
+                status_code=422,
+                details={
+                    "delivery_mode": delivery_mode,
+                    "commit_repo": clean_commit_repo,
+                    "required_action": "submit_the_full_commit_sha_that_exists_in_commit_repo",
+                },
+            )
         if not summary.strip() or not tests or (not clean_files and not clean_no_code_reason):
             raise DomainError(
                 "insufficient_work_evidence",
@@ -9586,14 +9866,92 @@ Attach a workspace to a host, creating the host row if it is new.
                     "Task is not in a state that accepts a work report",
                     status_code=409,
                 )
-            worktree, evidence_source = self._trusted_worktree(
-                connection, project, agent
+            worktree, evidence_source, workspace_root = self._trusted_worktree(
+                connection,
+                project,
+                agent,
+                # A local delivery reads the server-owned Project workspace, and
+                # an explicit commit_repo is checked against the Session's own
+                # worktree below. Neither needs the Session worktree to belong
+                # to the currently selected repository.
+                allow_unselected_repository=(
+                    bool(clean_commit_repo) or delivery_mode == "local"
+                ),
             )
-        if evidence_source == WORKSPACE_EVIDENCE_SERVER_VERIFIED:
-            system_evidence = self._collect_git_evidence(
-                project, agent, commit_hash, worktree=worktree, files=clean_files
+            multi_repo = self.workspace_spans_repositories(project)
+            session_is_git = False
+            auto_repository: Path | None = None
+            if evidence_source == WORKSPACE_EVIDENCE_SERVER_VERIFIED:
+                session_is_git = bool(_project_git_info(worktree)[2])
+                if (
+                    multi_repo
+                    and delivery_mode == "git"
+                    and commit_hash.strip()
+                    and not session_is_git
+                    and not clean_commit_repo
+                    and self._selected_repository_is_git(project)
+                ):
+                    # The Session runs outside Git, so the commit—not the
+                    # Session path—chooses which workspace repository proves it.
+                    # An explicit commit_repo is authoritative and never enters
+                    # this automatic selection (it may be the only remedy when
+                    # the scan is incomplete or a commit is ambiguous).
+                    auto_repository = self._workspace_repository_for_commit(
+                        connection, project, workspace_root, commit_hash
+                    )
+            if delivery_mode == "local":
+                # `local` is for deliveries Git cannot prove: deploy trees,
+                # build outputs, non-Git test directories. A file that sits in
+                # any Git worktree in the workspace could have been committed,
+                # so accepting it as "local" would be a way around commit
+                # evidence rather than a delivery of a different kind.
+                local_conflicts = self._local_delivery_conflicts(
+                    project, clean_files, workspace_root=workspace_root
+                )
+                if local_conflicts:
+                    raise DomainError(
+                        "delivery_mode_conflict",
+                        "delivery_mode=local cannot cover files inside a Git worktree in the workspace",
+                        status_code=422,
+                        details={
+                            "delivery_mode": delivery_mode,
+                            "files": local_conflicts[:20],
+                            "repository_path": str(
+                                dict(project).get("repository_path") or ""
+                            ),
+                            "required_action": "submit_git_delivery_with_commit_or_move_files_outside_the_git_worktrees",
+                        },
+                    )
+            elif clean_files and (
+                project["git_remote"] or multi_repo
+            ) and not COMMIT_HASH_PATTERN.fullmatch(commit_hash.strip()):
+                raise DomainError(
+                    "work_report_commit_required",
+                    "A Git delivery with changed files requires a full structured commit SHA; declare delivery_mode=local only when the files sit outside the workspace's Git worktrees",
+                    status_code=422,
+                    details={
+                        "delivery_mode": delivery_mode,
+                        "repository_path": str(
+                            dict(project).get("repository_path") or ""
+                        ),
+                        # Kept as the primary remedy because existing clients
+                        # branch on this exact value; the local channel is the
+                        # alternative when Git cannot prove the delivery.
+                        "required_action": "submit_full_commit_sha_for_changed_files",
+                        "alternative_action": "declare_local_delivery_for_files_outside_the_git_worktrees",
+                    },
+                )
+        if delivery_mode == "local":
+            # Local delivery is recorded from the Project workspace itself, not
+            # from a Git worktree: per-file hashes are the evidence and the
+            # report says explicitly that no commit exists.
+            system_evidence = self._local_delivery_evidence(
+                project,
+                workspace_root=workspace_root,
+                evidence_source=evidence_source,
+                files=clean_files,
             )
-        else:
+        elif evidence_source != WORKSPACE_EVIDENCE_SERVER_VERIFIED:
             # A client-asserted root is not a licence to run git on the server, so
             # no evidence is read from it. The report is still accepted - the
             # agent did the work - but it is recorded as carrying no server
@@ -9606,8 +9964,64 @@ Attach a workspace to a host, creating the host row if it is new.
                 "commit_hash": "",
                 "evidence_source": WORKSPACE_EVIDENCE_CLIENT_ASSERTED,
             }
+        elif clean_commit_repo:
+            # An explicit repository in the same registered workspace, validated
+            # and recorded as such. This is deliberately an override of the
+            # Project's selected repository and never an automatic choice: the
+            # explicit selection keeps controlling Git evidence by default.
+            repository_root, remote = self._resolve_commit_repository(
+                project_id, project, workspace_root, clean_commit_repo, commit_hash
+            )
+            if (
+                worktree.resolve() != workspace_root.resolve()
+                and not _same_git_repository(worktree, repository_root)
+            ):
+                # `_trusted_worktree` deferred the selected-repository identity
+                # check for this explicit override. The Session may run in the
+                # workspace root or in a worktree of the named repository, but
+                # not in some third repository that merely sits beside it.
+                raise DomainError(
+                    "untrusted_repository",
+                    "Session worktree does not belong to commit_repo",
+                    status_code=403,
+                    details={
+                        "commit_repo": clean_commit_repo,
+                        "required_action": "use_a_worktree_of_commit_repo_or_its_workspace_root",
+                    },
+                )
+            system_evidence = self._collect_commit_repository_evidence(
+                project,
+                repository_root,
+                remote,
+                clean_commit_repo,
+                commit_hash,
+                clean_files,
+            )
+        else:
+            evidence_worktree = worktree
+            if multi_repo:
+                if auto_repository is not None:
+                    evidence_worktree = auto_repository
+                elif not session_is_git:
+                    # The Session runs in a non-Git part of a multi-repository
+                    # workspace and the commit did not identify one repository;
+                    # fall back to the primary so the refusal names what was
+                    # searched instead of guessing.
+                    project_data = dict(project)
+                    evidence_worktree = repository_directory(
+                        Path(str(project_data["root_path"])),
+                        str(project_data.get("repository_path") or ""),
+                    )
+            system_evidence = self._collect_git_evidence(
+                project,
+                agent,
+                commit_hash,
+                worktree=evidence_worktree,
+                files=clean_files,
+                allow_workspace_repository=multi_repo,
+            )
         stored_commit = str(system_evidence.get("commit_hash") or "")
-        if commit_hash.strip() and (
+        if delivery_mode == "git" and commit_hash.strip() and (
             not system_evidence.get("captured")
             or system_evidence.get("reported_commit_exists") is not True
         ):
@@ -9622,6 +10036,8 @@ Attach a workspace to a host, creating the host row if it is new.
                     payload={
                         "commit_hash": "unknown",
                         "reported_commit_hash": commit_hash.strip(),
+                        "delivery_mode": delivery_mode,
+                        "commit_repo": clean_commit_repo,
                         # Only a server-verified root may be named here. A
                         # client-asserted path is the caller's own text, and
                         # echoing it into the Room would republish the very
@@ -9640,11 +10056,48 @@ Attach a workspace to a host, creating the host row if it is new.
                         "reason": system_evidence.get("reason") or "unverified_commit",
                     },
                 )
+            reason = system_evidence.get("reason") or "unverified_commit"
+            details = {
+                "commit_hash": "unknown",
+                "reported_commit_hash": commit_hash.strip(),
+                "delivery_mode": delivery_mode,
+                "event_id": event_id,
+                "reason": reason,
+            }
+            if clean_commit_repo:
+                details["commit_repo"] = clean_commit_repo
+            if evidence_source == WORKSPACE_EVIDENCE_SERVER_VERIFIED:
+                # What was searched, and what the caller could have named
+                # instead, so a nested-repository delivery stops being a blind
+                # retry loop (#376). The scan is bounded by the existing
+                # repository_scan_* settings and only runs on a refused report.
+                details.update(self._repository_diagnostics(project))
+                details["searched_worktree"] = str(
+                    system_evidence.get("worktree") or worktree
+                )
+            if reason == "not_a_git_worktree":
+                has_selection = bool(str(dict(project).get("repository_path") or ""))
+                details["required_action"] = (
+                    "recheck_repository_in_project_settings" if has_selection else
+                    "inspect_and_select_repository_in_project_settings"
+                )
+                raise DomainError(
+                    "repository_not_found" if has_selection else "repository_selection_required",
+                    "已关联仓库不可用，请在项目设置中重新检查仓库" if has_selection else
+                    "工作区尚未关联 Git 仓库，请在项目设置中重新检查并明确选择子仓库",
+                    status_code=409,
+                    details=details,
+                )
+            if "required_action" not in details:
+                details["required_action"] = (
+                    "retry_with_commit_repo_from_repositories_available_or_declare_local_delivery"
+                )
             raise DomainError(
                 "invalid_commit_hash",
-                "Reported commit_hash could not be verified in the registered worktree",
+                "Reported commit_hash could not be verified in the searched worktree; "
+                "name another repository with commit_repo or record a non-Git delivery with delivery_mode=local",
                 status_code=400,
-                details={"commit_hash": "unknown", "event_id": event_id},
+                details=details,
             )
         with self.database.connect(write=True) as connection:
             self._authenticate(connection, project_id, session_id, token)
@@ -9663,9 +10116,9 @@ Attach a workspace to a host, creating the host row if it is new.
                 """
                 INSERT INTO work_reports(
                     id, project_id, task_id, session_id, summary, files_json,
-                    no_code_change_reason, commit_hash, tests_json,
+                    no_code_change_reason, commit_hash, delivery_mode, tests_json,
                     system_evidence_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     report_id,
@@ -9676,6 +10129,7 @@ Attach a workspace to a host, creating the host row if it is new.
                     json_dump(clean_files),
                     clean_no_code_reason,
                     stored_commit,
+                    delivery_mode,
                     json_dump(tests),
                     json_dump(system_evidence),
                     now,
@@ -9728,6 +10182,8 @@ Attach a workspace to a host, creating the host row if it is new.
                     "files": clean_files,
                     "no_code_change_reason": clean_no_code_reason,
                     "commit_hash": commit_hash.strip(),
+                    "commit_repo": clean_commit_repo,
+                    "delivery_mode": delivery_mode,
                     "tests": tests,
                     "system_evidence": system_evidence,
                     "released_lease_ids": released_lease_ids,
@@ -9771,6 +10227,9 @@ Attach a workspace to a host, creating the host row if it is new.
             return {
                 "report_id": report_id,
                 "no_code_change_reason": clean_no_code_reason,
+                "commit_hash": stored_commit,
+                "commit_repo": clean_commit_repo,
+                "delivery_mode": delivery_mode,
                 "task_status": "awaiting_review",
                 "execution_status": "completed",
                 "verification_status": "pending",
@@ -9791,6 +10250,7 @@ Attach a workspace to a host, creating the host row if it is new.
         verdict: str,
         criteria: list[dict[str, Any]],
         notes: str = "",
+        repository_evidence: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if verdict not in REVIEW_VERDICTS:
             raise DomainError("invalid_review_verdict", "Unsupported review verdict")
@@ -9817,6 +10277,17 @@ Attach a workspace to a host, creating the host row if it is new.
             self._require_independent_reviewer(
                 connection, project_id, task, reviewer
             )
+            if repository_evidence is not None:
+                from .remote_review import validate_repository_review
+
+                report = self._latest_work_report(connection, project_id, task_id)
+                project = self._require_project(connection, project_id)
+                repository_evidence = validate_repository_review(
+                    dict(project),
+                    self._work_report_dict(report) if report is not None else None,
+                    repository_evidence, criteria, self.settings.list_input_max_count,
+                    verdict=verdict,
+                )
             expected = json_load(task["acceptance_criteria_json"], [])
             if verdict == "approved" and (
                 any(assessed.get(item) != "passed" for item in expected)
@@ -9826,7 +10297,7 @@ Attach a workspace to a host, creating the host row if it is new.
                     "acceptance_criteria_not_satisfied",
                     "Approved reviews must mark every acceptance criterion as passed",
                     status_code=409,
-                    details={"expected": expected, "assessed": assessed},
+                    details=self._review_criteria_diagnostics(expected, criteria, assessed),
                 )
             review_id = new_id("review")
             now = iso_now()
@@ -9890,6 +10361,8 @@ Attach a workspace to a host, creating the host row if it is new.
                     "review_id": review_id,
                     "verdict": verdict,
                     "criteria": criteria,
+                    **({"repository_evidence": repository_evidence}
+                       if repository_evidence is not None else {}),
                     "notes": notes.strip(),
                     # from_* pairs: task_history.state_changes() reports nothing
                     # for an event carrying only the new value, so a review that
@@ -10015,7 +10488,8 @@ Attach a workspace to a host, creating the host row if it is new.
             for report_row in connection.execute(
                 """
                 SELECT payload_json FROM events
-                WHERE project_id = ? AND task_id = ? AND event_type = 'work.report'
+                WHERE project_id = ? AND task_id = ?
+                  AND event_type IN ('work.reported', 'work.report')
                 ORDER BY id DESC LIMIT 1
                 """,
                 (project_id, task_id),
@@ -11072,20 +11546,286 @@ Attach a workspace to a host, creating the host row if it is new.
             return WORKSPACE_EVIDENCE_SERVER_VERIFIED
         return WORKSPACE_EVIDENCE_CLIENT_ASSERTED
 
+    def matches_contained_project_worktree(self, project: Mapping[str, Any], checkout: Path) -> bool:
+        """Match a contained worktree to the Project's workspace boundary.
+
+        The historical case is a linked worktree of the selected repository. A
+        multi-repository workspace (#377) also matches any real Git worktree
+        inside its root that no other active Room owns; without that, a client
+        opened on a sibling repository could never reach the Room.
+        """
+        try:
+            project_data = dict(project)
+            root = Path(str(project_data["root_path"])).expanduser().resolve()
+            checkout = checkout.expanduser().resolve()
+            checkout.relative_to(root)
+            registration = load_checkout_registration(checkout)
+            if registration and registration.get("project_key") != project_data.get("project_key"):
+                return False
+            selected = repository_directory(root, str(project_data.get("repository_path") or ""))
+            remote, git_root, inside = _project_git_info(checkout)
+            if not inside:
+                return False
+            if _same_git_repository(checkout, selected):
+                return derive_logical_path(checkout, git_root).casefold() == str(
+                    project_data.get("logical_path") or ""
+                ).casefold()
+            if not self.workspace_spans_repositories(project_data):
+                return False
+            with self.database.connect() as connection:
+                owner = self._other_room_owning_repository(
+                    connection,
+                    str(project_data["id"]),
+                    git_root,
+                    remote,
+                    checkout,
+                )
+            return owner is None
+        except (DomainError, OSError, ValueError, RuntimeError):
+            return False
+
+    def _selected_repository_is_git(self, project: Mapping[str, Any]) -> bool:
+        """Whether the configured primary repository is still a Git worktree.
+
+        A multi-repository auto-selection must not preempt a known
+        configuration error: when the operator's selected repository is missing
+        or no longer a worktree, the report should say so instead of falling
+        into a scan-completeness error about a different candidate.
+        """
+        project_data = dict(project)
+        selection = str(project_data.get("repository_path") or "")
+        if not selection:
+            return False
+        root = Path(str(project_data["root_path"])).expanduser().resolve(
+            strict=False
+        )
+        try:
+            selected = repository_directory(root, selection)
+        except (DomainError, OSError, ValueError):
+            return False
+        return bool(_project_git_info(selected)[2])
+
+    def workspace_spans_repositories(
+        self, project: Mapping[str, Any]
+    ) -> bool:
+        """True for the explicit multi-repository workspace shape (#377).
+
+        A Project rooted at a non-Git workspace and naming a primary repository
+        stands for that whole workspace; its siblings are first-class work
+        targets, not second-class evidence. A Project whose own root is a Git
+        worktree keeps the single-repository contract.
+        """
+        project_data = dict(project)
+        selection = str(project_data.get("repository_path") or "")
+        if not selection:
+            return False
+        root = Path(str(project_data["root_path"])).expanduser().resolve(
+            strict=False
+        )
+        _remote, _git_root, root_is_worktree = _project_git_info(root)
+        return not root_is_worktree
+
+    def _other_room_owning_repository(
+        self,
+        connection: Any,
+        project_id: str,
+        repository_root: Path,
+        remote: str,
+        worktree: Path,
+    ) -> dict[str, Any] | None:
+        """Find an active Room that already scopes the repository being used.
+
+        A workspace may contain independent repositories, but not ones another
+        Room already owns: otherwise a parent Room could quietly absorb work
+        that belongs to a dedicated subproject Room.
+        """
+        try:
+            repository_root = repository_root.resolve(strict=False)
+            worktree = worktree.resolve(strict=False)
+        except OSError:
+            return None
+        root_key = os.path.normcase(str(repository_root))
+        normalized = normalize_remote(remote)
+        try:
+            logical = derive_logical_path(worktree, repository_root).casefold()
+        except DomainError:
+            logical = ""
+        for row in connection.execute(
+            "SELECT * FROM projects WHERE archived_at IS NULL AND id <> ?",
+            (project_id,),
+        ):
+            other = dict(row)
+            scope = stored_project_scope(other)
+            if scope["kind"] == "path":
+                if os.path.normcase(str(scope["identity"])) == root_key:
+                    return other
+                continue
+            if not normalized or scope["identity"] != normalized:
+                continue
+            other_logical = str(scope["logical_path"] or "").casefold()
+            if (
+                not other_logical
+                or logical == other_logical
+                or logical.startswith(f"{other_logical}/")
+                or other_logical.startswith(f"{logical}/")
+            ):
+                return other
+        return None
+
+    def _workspace_repository_for_commit(
+        self,
+        connection: Any,
+        project: Mapping[str, Any],
+        workspace_root: Path,
+        commit_hash: str,
+    ) -> Path | None:
+        """Let a commit pick its repository inside a multi-repository workspace.
+
+        Used only when the Session itself runs outside Git (the workspace root or
+        a non-Git directory). The commit is verified in every candidate
+        worktree, so no repository is chosen by name order or by being first; a
+        commit present in more than one distinct repository is refused as
+        ambiguous instead of being attributed to one of them.
+        """
+        commit = commit_hash.strip()
+        if not COMMIT_HASH_PATTERN.fullmatch(commit):
+            return None
+        project_data = dict(project)
+        project_root = Path(str(project_data["root_path"])).expanduser().resolve(
+            strict=False
+        )
+        scan_root = project_root
+        try:
+            workspace_key = workspace_root.resolve(strict=False)
+            workspace_key.relative_to(project_root)
+        except (OSError, ValueError):
+            pass
+        else:
+            scan_root = workspace_key
+        try:
+            inspection = self.inspect_repository_candidates(str(scan_root))
+        except (DomainError, OSError, ValueError):
+            return None
+        if not inspection.get("complete") or inspection.get("truncated"):
+            # A bounded scan that hit a depth, count or time limit cannot prove
+            # that this is the only repository containing the commit. Refuse to
+            # attribute it automatically and let the caller name one.
+            discovered = [
+                {
+                    "relative_path": candidate.get("relative_path") or "",
+                    "repository_root": candidate.get("repository_root") or "",
+                    "logical_path": candidate.get("logical_path") or "",
+                }
+                for candidate in (inspection.get("candidates") or [])[:20]
+            ]
+            raise DomainError(
+                "repository_scan_incomplete",
+                "Repository scan was incomplete; name the repository explicitly with commit_repo",
+                status_code=409,
+                details={
+                    "commit_hash": commit,
+                    "scan_complete": bool(inspection.get("complete")),
+                    "truncated": bool(inspection.get("truncated")),
+                    "repositories_available": discovered,
+                    "required_action": "pass_commit_repo_to_choose_the_repository",
+                },
+            )
+        matches: list[Path] = []
+        for candidate in inspection.get("candidates", []):
+            path = Path(str(candidate.get("project_path") or ""))
+            remote, git_root, inside = _project_git_info(path)
+            if not inside:
+                continue
+            code, _stdout, _stderr = run_git_capture(
+                [
+                    "git",
+                    "-C",
+                    str(path),
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    f"{commit}^{{commit}}",
+                ]
+            )
+            if code != 0:
+                continue
+            owner = self._other_room_owning_repository(
+                connection,
+                str(project_data["id"]),
+                git_root,
+                remote,
+                path,
+            )
+            if owner is not None:
+                continue
+            if any(_same_git_repository(path, existing) for existing in matches):
+                # The main worktree and a linked worktree of the same repository
+                # are one repository, not two candidates.
+                continue
+            matches.append(path)
+        if len(matches) > 1:
+            relative: list[str] = []
+            for path in matches:
+                try:
+                    relative.append(
+                        path.resolve().relative_to(project_root).as_posix()
+                    )
+                except (OSError, ValueError):
+                    relative.append(str(path))
+            raise DomainError(
+                "ambiguous_commit_repository",
+                "The commit exists in more than one repository in this workspace; name one with commit_repo",
+                status_code=409,
+                details={
+                    "commit_hash": commit,
+                    "repositories": relative[:20],
+                    "required_action": "pass_commit_repo_to_choose_the_repository",
+                },
+            )
+        return matches[0] if matches else None
+
+    @staticmethod
+    def _repository_owned_error(
+        owner: Mapping[str, Any], repository_path: str
+    ) -> DomainError:
+        return DomainError(
+            "repository_owned_by_another_room",
+            "Repository is owned by another active Room",
+            status_code=409,
+            details={
+                "repository_path": repository_path,
+                "project_id": owner.get("id"),
+                "project_name": owner.get("name"),
+                "required_action": "use_that_repository_room",
+            },
+        )
+
     def _trusted_worktree(
         self,
         connection: Any,
         project: Mapping[str, Any],
         agent: Mapping[str, Any],
-    ) -> tuple[Path, str]:
-        """Resolve the worktree to inspect, and say where its root came from.
+        *,
+        allow_unselected_repository: bool = False,
+    ) -> tuple[Path, str, Path]:
+        """Resolve the worktree to inspect, where its root came from, and the
+        registered workspace anchor.
 
         Returns the resolved path together with the workspace's evidence source
         so the caller can decide whether running git on it is justified. The
-        containment check below is retained for verified roots; for a
-        client-asserted one it proves only that the caller stayed inside the
-        directory it itself named, so the path is returned unverified and the
-        caller must not read git from it.
+        third value is the registered workspace root: it bounds what an explicit
+        ``commit_repo`` may name, which is a wider boundary than the selected
+        repository but narrower than the Project. The containment check below is
+        retained for verified roots; for a client-asserted one it proves only
+        that the caller stayed inside the directory it itself named, so the path
+        is returned unverified and the caller must not read git from it.
+
+        ``allow_unselected_repository`` exists for an explicit ``commit_repo``:
+        a multi-repository workspace may run a Session inside one of its sibling
+        repositories, so the selected-repository identity check is delegated to
+        the caller, which then proves the reported worktree belongs to the
+        repository the report actually names. It never widens the workspace
+        containment check above.
         """
         workspace = None
         agent_data = dict(agent)
@@ -11127,24 +11867,71 @@ Attach a workspace to a host, creating the host row if it is new.
                 status_code=403,
                 details={"workspace_id": workspace["id"]},
             ) from error
-        selection = str(dict(project).get("repository_path") or "")
+        if evidence_source != WORKSPACE_EVIDENCE_SERVER_VERIFIED:
+            return reported, evidence_source, root
+        project_data = dict(project)
+        selection = str(project_data.get("repository_path") or "")
+        project_root = Path(str(project_data["root_path"])).expanduser().resolve(strict=False)
+        try:
+            root.relative_to(project_root)
+        except ValueError:
+            pass
+        else:
+            # Local parent/direct-worktree Sessions must follow the current
+            # operator selection, not the repository cached at registration.
+            # In particular, two independent clones with the same origin are
+            # not interchangeable after an explicit workspace selection.
+            selected = repository_directory(project_root, selection)
+            multi_repo = self.workspace_spans_repositories(project_data)
+            if reported == project_root:
+                # A multi-repository workspace keeps the reported root so the
+                # caller can let the commit choose its repository (#377); a
+                # single-repository Project still defaults to its selection.
+                return (
+                    reported
+                    if (allow_unselected_repository or multi_repo)
+                    else selected
+                ), evidence_source, root
+            if multi_repo:
+                # #377: the workspace, not the selected child, is the evidence
+                # boundary. Every real Git worktree inside it may work, unless
+                # another active Room already owns that repository.
+                remote, git_root, is_worktree = _project_git_info(reported)
+                if is_worktree:
+                    try:
+                        relative = git_root.relative_to(project_root).as_posix()
+                    except ValueError:
+                        relative = ""
+                    owner = self._other_room_owning_repository(
+                        connection,
+                        project_data["id"],
+                        git_root,
+                        remote,
+                        reported,
+                    )
+                    if owner is not None:
+                        raise self._repository_owned_error(owner, relative)
+                return reported, evidence_source, root
+            if not allow_unselected_repository and (
+                selection or _project_git_info(selected)[2]
+            ):
+                if not _same_git_repository(reported, selected):
+                    raise DomainError("untrusted_repository", "Session worktree does not belong to the selected repository",
+                                      status_code=403, details={"required_action": "use_selected_repository"})
+            return reported, evidence_source, root
         if selection:
             selection = str(json_load(workspace["metadata_json"], {}).get("repository_path", selection))
             selected = repository_directory(root, selection)
             if reported != root:
-                try:
-                    reported.relative_to(selected)
-                except ValueError as error:
-                    raise DomainError("untrusted_repository", "Session worktree is outside the selected repository",
-                                      status_code=403, details={"required_action": "use_selected_repository"}) from error
-                # A deeper independent repository is a different scope even inside the selected path.
-                _remote, actual_root, inside = _project_git_info(reported)
-                _selected_remote, selected_root, _selected_inside = _project_git_info(selected)
-                if inside and actual_root != selected_root:
-                    raise DomainError("untrusted_repository", "Session worktree belongs to a nested independent repository",
-                                      status_code=403, details={"required_action": "use_a_separate_repository_room"})
-            return selected, evidence_source
-        return reported, evidence_source
+                # Containment was checked against the registered workspace.
+                # A linked worktree can be its selected repository's sibling;
+                # matching remotes or directory nesting cannot prove ownership.
+                if not allow_unselected_repository and not _same_git_repository(reported, selected):
+                    raise DomainError("untrusted_repository", "Session worktree does not belong to the selected repository",
+                                      status_code=403, details={"required_action": "use_selected_repository"})
+                return reported, evidence_source, root
+            return selected, evidence_source, root
+        return reported, evidence_source, root
 
     def _collect_git_status(self, worktree: Path) -> dict[str, Any]:
         return self._collect_git_evidence_from_worktree(worktree, "")
@@ -11188,17 +11975,34 @@ Attach a workspace to a host, creating the host row if it is new.
         *,
         worktree: Path | None = None,
         files: list[str] | None = None,
+        allow_workspace_repository: bool = False,
     ) -> dict[str, Any]:
         resolved = worktree or Path(agent["worktree"] or project["root_path"])
         project_data = dict(project)
+        project_root = Path(str(project_data["root_path"])).expanduser().resolve(
+            strict=False
+        )
+        selection = str(project_data.get("repository_path") or "")
+        primary = (
+            repository_directory(project_root, selection) if selection else None
+        )
         remote, git_root, is_worktree = _project_git_info(resolved)
-        if is_worktree:
+        is_primary = bool(
+            primary is not None
+            and is_worktree
+            and _same_git_repository(resolved, primary)
+        )
+        if is_worktree and not (
+            allow_workspace_repository and not is_primary
+        ):
             stored_scope = stored_project_scope(project_data)
             logical = derive_logical_path(resolved, git_root)
             expected_logical = str(project_data.get("logical_path") or "")
             identity_matches = (normalize_remote(remote) == stored_scope["identity"]
                                 if stored_scope["kind"] == "git" else
                                 os.path.normcase(str(git_root)) == stored_scope["identity"])
+            if not identity_matches and stored_scope["kind"] == "path":
+                identity_matches = _same_git_repository(resolved, Path(stored_scope["identity"]))
             scope_matches = (logical.casefold() == expected_logical.casefold() or
                              logical.casefold().startswith(expected_logical.casefold() + "/") or
                              not expected_logical)
@@ -11208,32 +12012,507 @@ Attach a workspace to a host, creating the host row if it is new.
         evidence = self._collect_git_evidence_from_worktree(resolved, commit_hash)
         evidence["schema_version"] = 2
         evidence["workspace_root"] = str(project_data["root_path"])
-        evidence["repository_path"] = str(project_data.get("repository_path") or "")
-        evidence["file_evidence"] = self._repository_file_evidence(resolved, files or [])
+        evidence["repository_root"] = str(git_root) if is_worktree else ""
+        evidence["repository_remote"] = remote
+        evidence["repository_path"] = selection
+        if is_worktree and not is_primary:
+            # #377: a sibling repository inside the same workspace. The caller
+            # already proved it is inside the registered workspace and not owned
+            # by another Room; record which repository the evidence came from.
+            try:
+                evidence["repository_path"] = git_root.relative_to(
+                    project_root
+                ).as_posix()
+            except ValueError:
+                evidence["repository_path"] = ""
+        if is_primary or not is_worktree:
+            evidence["file_evidence"] = self._repository_file_evidence(
+                resolved, files or [], prefix=selection
+            )
+        else:
+            evidence["file_evidence"] = self._workspace_repository_file_evidence(
+                project_root,
+                Path(str(git_root)),
+                str(evidence["repository_path"]),
+                files or [],
+            )
         return evidence
 
-    def _repository_file_evidence(self, root: Path, files: list[str]) -> list[dict[str, Any]]:
-        evidence = []
+    def _workspace_repository_file_evidence(
+        self,
+        project_root: Path,
+        repository_root: Path,
+        relative: str,
+        files: list[str],
+    ) -> list[dict[str, Any]]:
+        """File evidence for a repository that is not the primary one (#377).
+
+        Report paths are project-root relative by contract, so a path under the
+        repository's workspace path is hashed from that repository. Anything
+        else is recorded as outside this repository instead of being looked up
+        under the workspace root or a same-named path inside the repository.
+        """
+        prefix = f"{relative}/" if relative else ""
+        inside: list[tuple[str, str]] = []
+        outside: dict[str, dict[str, Any]] = {}
+        for name in files:
+            if prefix and not name.startswith(prefix):
+                outside[name] = {"path": name, "status": "outside_repository"}
+            else:
+                inside.append(
+                    (name, name[len(prefix):] if prefix else name)
+                )
+        captured = {
+            item["path"]: item
+            for item in self._repository_file_evidence(
+                repository_root,
+                [relative_name for _reported, relative_name in inside],
+            )
+        }
+        by_reported: dict[str, dict[str, Any]] = {}
+        for reported, relative_name in inside:
+            item = dict(
+                captured.get(relative_name)
+                or {"path": relative_name, "status": "missing_or_not_file"}
+            )
+            if relative_name != reported:
+                item["repository_relative_path"] = relative_name
+                item["path"] = reported
+            by_reported[reported] = item
+        return [
+            outside.get(name) or by_reported[name]
+            for name in files
+        ]
+
+    def _selected_repository_roots(
+        self, project: Mapping[str, Any]
+    ) -> list[Path]:
+        """Every repository the Project's current selection treats as Git.
+
+        A Project with an explicit selection is bounded by that child; one
+        rooted directly in a Git worktree is bounded by that worktree. This is
+        what keeps ``delivery_mode=local`` from becoming a way around commit
+        evidence for files the selected repository could prove.
+        """
+        project_data = dict(project)
+        root = Path(str(project_data["root_path"])).expanduser().resolve(
+            strict=False
+        )
+        selection = str(project_data.get("repository_path") or "")
+        if selection:
+            try:
+                return [repository_directory(root, selection)]
+            except (DomainError, OSError, ValueError):
+                return []
+        _remote, git_root, inside = _project_git_info(root)
+        return [git_root] if inside else []
+
+    def _local_delivery_conflicts(
+        self,
+        project: Mapping[str, Any],
+        files: list[str],
+        *,
+        workspace_root: Path,
+    ) -> list[str]:
+        """Files a local delivery cannot claim because Git could prove them.
+
+        The primary repository is checked as before. Each file's ancestors are
+        then walked up to the Project root looking for a Git marker: that
+        catches sibling and nested repositories, including linked worktrees
+        whose ``.git`` is a file, without a recursive scan.
+        """
+        project_data = dict(project)
+        root = Path(str(project_data["root_path"])).expanduser().resolve(
+            strict=False
+        )
+        try:
+            boundary = workspace_root.resolve(strict=False)
+            boundary.relative_to(root)
+        except (OSError, ValueError):
+            boundary = root
+        repository_roots = self._selected_repository_roots(project_data)
+        conflicts: set[str] = set()
+        for name in files:
+            try:
+                candidate = (root / name).resolve()
+                candidate.relative_to(boundary)
+            except (OSError, ValueError):
+                continue
+            for repository_root in repository_roots:
+                try:
+                    candidate.relative_to(repository_root.resolve())
+                except (OSError, ValueError):
+                    continue
+                conflicts.add(name)
+                break
+            else:
+                current = candidate.parent
+                while True:
+                    try:
+                        if (current / ".git").exists():
+                            conflicts.add(name)
+                            break
+                    except OSError:
+                        break
+                    if current == root or current.parent == current:
+                        break
+                    current = current.parent
+        return sorted(conflicts)
+
+    def _local_delivery_files(
+        self,
+        project_root: Path,
+        workspace_root: Path,
+        files: list[str],
+    ) -> list[dict[str, Any]]:
+        """Hash project-relative files that live in the Session's workspace.
+
+        Report paths are project-root relative by contract, but the Session only
+        registered one workspace below that root. A file outside the registered
+        workspace is reported as such instead of being hashed merely because the
+        server process can read it.
+        """
+        root = project_root.resolve(strict=False)
+        anchor = workspace_root.resolve(strict=False)
+        allowed: list[str] = []
+        outside: set[str] = set()
+        for name in files:
+            try:
+                (root / name).resolve().relative_to(anchor)
+            except (OSError, ValueError):
+                outside.add(name)
+            else:
+                allowed.append(name)
+        captured = {
+            item["path"]: item
+            for item in self._repository_file_evidence(
+                root, allowed, outside_status="outside_workspace"
+            )
+        }
+        evidence: list[dict[str, Any]] = []
+        for name in files:
+            if name in outside:
+                evidence.append({"path": name, "status": "outside_workspace"})
+            else:
+                evidence.append(captured[name])
+        return evidence
+
+    def _local_delivery_evidence(
+        self,
+        project: Mapping[str, Any],
+        *,
+        workspace_root: Path,
+        evidence_source: str,
+        files: list[str],
+    ) -> dict[str, Any]:
+        """Per-file evidence for a delivery that has no commit to verify.
+
+        The Project root is server-owned configuration, so hashing files there
+        does not run Git against a caller-asserted path. A client-asserted
+        Workspace still gets no file detail: the report is accepted, but it
+        says explicitly that the local evidence was not captured by the server.
+        """
+        root = Path(str(project["root_path"])).expanduser().resolve(strict=False)
+        if evidence_source != WORKSPACE_EVIDENCE_SERVER_VERIFIED:
+            return {
+                "schema_version": 2,
+                "captured": False,
+                "reason": "workspace_evidence_untrusted",
+                "delivery_mode": "local",
+                "delivery_verified": "unverified",
+                "workspace_root": "",
+                "evidence_source": evidence_source,
+                "file_evidence": [],
+            }
+        return {
+            "schema_version": 2,
+            "captured": True,
+            "reason": "",
+            "delivery_mode": "local",
+            "delivery_verified": "local_only",
+            "workspace_root": str(root),
+            "evidence_source": evidence_source,
+            "file_evidence": self._local_delivery_files(
+                root, workspace_root, files
+            ),
+        }
+
+    def _resolve_commit_repository(
+        self,
+        project_id: str,
+        project: Mapping[str, Any],
+        workspace_root: Path,
+        commit_repo: str,
+        commit_hash: str = "",
+    ) -> tuple[Path, str]:
+        """Resolve an explicitly named repository inside the workspace.
+
+        The caller names the repository; the server proves that the name is
+        contained in the Project root *and* in the Workspace this Session
+        actually registered, that no symlink/junction escaped, and that Git
+        agrees it is a worktree root. Nothing here searches or guesses.
+        """
+        project_data = dict(project)
+        root = Path(str(project_data["root_path"])).expanduser().resolve(
+            strict=False
+        )
+        candidate = (root / commit_repo).resolve(strict=False)
+        try:
+            candidate.relative_to(root)
+            candidate.relative_to(workspace_root.resolve())
+        except (OSError, ValueError):
+            raise DomainError(
+                "invalid_commit_repo",
+                "commit_repo must stay inside the registered workspace",
+                status_code=422,
+                details={
+                    "commit_repo": commit_repo,
+                    "reported_commit_hash": commit_hash.strip(),
+                    "required_action": "use_a_repository_inside_the_registered_workspace",
+                },
+            )
+        remote, git_root, is_worktree = _project_git_info(candidate)
+        if not is_worktree:
+            # The caller asked for a specific repository and the path is not
+            # one. Answer with the same actionable diagnostics as an
+            # unverified commit, so the next step is visible instead of a
+            # required_action pointing at a list that was never returned.
+            diagnostics = self._repository_diagnostics(project_data)
+            available = diagnostics.get("repositories_available") or []
+            raise DomainError(
+                "repository_not_found",
+                "commit_repo is not a Git worktree",
+                status_code=409,
+                details={
+                    "commit_repo": commit_repo,
+                    "reported_commit_hash": commit_hash.strip(),
+                    "reason": "not_a_git_worktree",
+                    "searched_worktree": str(candidate),
+                    "repositories_available": available,
+                    "repositories_excluded": diagnostics.get(
+                        "repositories_excluded"
+                    )
+                    or [],
+                    "repository_scan_complete": diagnostics.get(
+                        "repository_scan_complete"
+                    ),
+                    "repository_scan_truncated": diagnostics.get(
+                        "repository_scan_truncated"
+                    ),
+                    "required_action": (
+                        "use_a_git_repository_from_repositories_available"
+                        if available
+                        else "inspect_and_select_repository_in_project_settings"
+                    ),
+                },
+            )
+        if os.path.normcase(str(git_root.resolve())) != os.path.normcase(
+            str(candidate)
+        ):
+            raise DomainError(
+                "invalid_commit_repo",
+                "commit_repo must name a repository root, not a path inside one",
+                status_code=422,
+                details={
+                    "commit_repo": commit_repo,
+                    "reported_commit_hash": commit_hash.strip(),
+                    "repository_root": str(git_root),
+                    "required_action": "use_the_repository_root_relative_path",
+                },
+            )
+        with self.database.connect() as connection:
+            owner = self._other_room_owning_repository(
+                connection, project_id, git_root, remote, candidate
+            )
+        if owner is not None:
+            raise self._repository_owned_error(owner, commit_repo)
+        return candidate, remote
+
+    def _commit_repository_file_evidence(
+        self,
+        project: Mapping[str, Any],
+        commit_repo: str,
+        files: list[str],
+    ) -> list[dict[str, Any]]:
+        """Map project-relative report paths onto a named repository's paths.
+
+        A mixed delivery is legitimate: the commit proves the files inside the
+        named repository, while deploy outputs elsewhere are parts of the same
+        task. Files outside the named repository are recorded as such rather
+        than silently hashed from a same-named path inside it.
+        """
+        root = Path(str(project["root_path"])).expanduser().resolve(strict=False)
+        repository_root = (root / commit_repo).resolve(strict=False)
+        prefix = f"{commit_repo}/" if commit_repo else ""
+        mapped: list[tuple[str, str | None]] = []
+        for name in files:
+            if prefix and not name.startswith(prefix):
+                mapped.append((name, None))
+            else:
+                mapped.append((name, name[len(prefix):] if prefix else name))
+        captured = {
+            item["path"]: item
+            for item in self._repository_file_evidence(
+                repository_root,
+                [relative for _reported, relative in mapped if relative is not None],
+            )
+        }
+        evidence: list[dict[str, Any]] = []
+        for reported, relative in mapped:
+            if relative is None:
+                evidence.append(
+                    {"path": reported, "status": "outside_commit_repository"}
+                )
+                continue
+            item = dict(
+                captured.get(relative)
+                or {"path": relative, "status": "missing_or_not_file"}
+            )
+            if relative != reported:
+                item["repository_relative_path"] = relative
+                item["path"] = reported
+            evidence.append(item)
+        return evidence
+
+    def _collect_commit_repository_evidence(
+        self,
+        project: Mapping[str, Any],
+        repository_root: Path,
+        remote: str,
+        commit_repo: str,
+        commit_hash: str,
+        files: list[str],
+    ) -> dict[str, Any]:
+        project_data = dict(project)
+        evidence = self._collect_git_evidence_from_worktree(
+            repository_root, commit_hash
+        )
+        evidence["schema_version"] = 2
+        evidence["workspace_root"] = str(project_data["root_path"])
+        evidence["repository_path"] = commit_repo
+        evidence["commit_repo"] = commit_repo
+        evidence["repository_remote"] = remote
+        evidence["evidence_source"] = WORKSPACE_EVIDENCE_SERVER_VERIFIED
+        evidence["file_evidence"] = self._commit_repository_file_evidence(
+            project_data, commit_repo, files
+        )
+        return evidence
+
+    def _repository_diagnostics(
+        self, project: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Bounded list of repositories a refused caller could name.
+
+        Runs only on a refused report and only from a server-verified
+        workspace, so the existing ``repository_scan_*`` limits (depth,
+        directory count, deadline) bound both cost and disclosure. The result
+        turns "which worktree did it look in?" into one concrete next step.
+        """
+        project_data = dict(project)
+        try:
+            inspection = self.inspect_repository_candidates(
+                str(project_data["root_path"])
+            )
+        except (DomainError, OSError, ValueError):
+            return {
+                "repositories_available": [],
+                "repositories_excluded": [],
+                "repository_scan_complete": False,
+                "repository_scan_truncated": True,
+            }
+        available: list[dict[str, Any]] = []
+        excluded: list[dict[str, Any]] = []
+        with self.database.connect() as connection:
+            for candidate in inspection.get("candidates", [])[:20]:
+                path = Path(str(candidate.get("project_path") or ""))
+                remote, git_root, inside = _project_git_info(path)
+                if not inside:
+                    continue
+                entry = {
+                    "relative_path": candidate.get("relative_path") or "",
+                    "logical_path": candidate.get("logical_path") or "",
+                    "repository_root": candidate.get("repository_root") or "",
+                    "remote": remote,
+                }
+                owner = self._other_room_owning_repository(
+                    connection,
+                    str(project_data["id"]),
+                    git_root,
+                    remote,
+                    path,
+                )
+                if owner is not None:
+                    excluded.append(
+                        {
+                            **entry,
+                            "reason": "owned_by_another_room",
+                            "project_id": owner.get("id"),
+                            "project_name": owner.get("name"),
+                        }
+                    )
+                else:
+                    available.append(entry)
+        return {
+            "repositories_available": available,
+            "repositories_excluded": excluded,
+            "repository_scan_complete": bool(inspection.get("complete")),
+            "repository_scan_truncated": bool(inspection.get("truncated")),
+        }
+
+    def _repository_file_evidence(
+        self,
+        root: Path,
+        files: list[str],
+        *,
+        outside_status: str = "unreadable_or_outside_repository",
+        prefix: str = "",
+    ) -> list[dict[str, Any]]:
+        """Hash reported files, accepting both path spellings (#377).
+
+        Report paths are project-root relative by contract, but historical
+        callers of a selected child repository pass paths relative to that
+        repository. When a path starts with the repository's workspace prefix it
+        is tried both stripped and as typed, and the first readable form wins,
+        so neither spelling silently stops producing evidence.
+        """
+        root = root.resolve()
+        evidence: list[dict[str, Any]] = []
         budget = self.settings.repository_evidence_max_file_bytes
         for name in files:
             item: dict[str, Any] = {"path": name}
-            try:
-                path = (root / name).resolve()
-                path.relative_to(root.resolve())
+            candidates: list[str] = []
+            if prefix and name.startswith(f"{prefix}/"):
+                candidates.append(name[len(prefix) + 1:])
+            candidates.append(name)
+            status = outside_status
+            for relative in candidates:
+                try:
+                    path = (root / relative).resolve()
+                    path.relative_to(root)
+                except (OSError, ValueError):
+                    continue
                 if not path.is_file():
-                    item["status"] = "missing_or_not_file"
-                elif path.stat().st_size > budget:
+                    status = "missing_or_not_file"
+                    continue
+                if path.stat().st_size > budget:
                     item["status"] = "byte_budget_exceeded"
-                else:
-                    with path.open("rb") as stream:
-                        content = stream.read(budget + 1)
-                    if len(content) > budget:
-                        item["status"] = "byte_budget_exceeded"
-                    else:
-                        budget -= len(content)
-                        item.update(status="captured", size_bytes=len(content), sha256=hashlib.sha256(content).hexdigest())
-            except (OSError, ValueError):
-                item["status"] = "unreadable_or_outside_repository"
+                    break
+                with path.open("rb") as stream:
+                    content = stream.read(budget + 1)
+                if len(content) > budget:
+                    item["status"] = "byte_budget_exceeded"
+                    break
+                budget -= len(content)
+                item.update(
+                    status="captured",
+                    size_bytes=len(content),
+                    sha256=hashlib.sha256(content).hexdigest(),
+                )
+                if relative != name:
+                    item["repository_relative_path"] = relative
+                break
+            else:
+                item["status"] = status
             evidence.append(item)
         return evidence
 
@@ -11432,12 +12711,11 @@ Attach a workspace to a host, creating the host row if it is new.
     ) -> tuple[list[dict[str, Any]], int]:
         """Sessions for one Project with activity/unread counters attached.
 
-        Both counters used to be correlated subqueries in the ``SELECT`` list,
-        so the statement was evaluated once per Session row and every snapshot
-        or presence poll paid Sessions x 2 extra event scans. They are now two
-        grouped aggregates joined onto the Session row, and the Session list is
-        bounded newest-first: a Project accumulates one Session per agent
-        process for its whole life, so an unbounded read only ever grew.
+        Activity is aggregated once. Unread counts use one ordered read of
+        event numbers and a binary search per returned Session. A grouped
+        Session/event range join still materialized Sessions x unread events,
+        including old Sessions beyond the page limit, and stalled presence
+        polling after a busy Project accumulated history.
         Returns ``(rows, total_sessions)`` so a truncated read can say so.
         """
         total = int(
@@ -11447,7 +12725,7 @@ Attach a workspace to a host, creating the host row if it is new.
             ).fetchone()["c"]
         )
         statement = """
-            SELECT a.*, activity.last_activity_at, unread.unread_count
+            SELECT a.*, activity.last_activity_at
             FROM agent_sessions a
             LEFT JOIN (
                 SELECT actor_session_id, MAX(created_at) AS last_activity_at
@@ -11455,27 +12733,31 @@ Attach a workspace to a host, creating the host row if it is new.
                 WHERE project_id = ? AND actor_session_id IS NOT NULL
                 GROUP BY actor_session_id
             ) activity ON activity.actor_session_id = a.id
-            LEFT JOIN (
-                SELECT a2.id AS session_id, COUNT(e.id) AS unread_count
-                FROM agent_sessions a2
-                LEFT JOIN events e
-                  ON e.project_id = a2.project_id
-                 AND e.project_seq > a2.last_read_cursor
-                WHERE a2.project_id = ?
-                GROUP BY a2.id
-            ) unread ON unread.session_id = a.id
             WHERE a.project_id = ?
             ORDER BY a.created_at DESC, a.id DESC
         """
-        params: list[Any] = [project_id, project_id, project_id]
+        params: list[Any] = [project_id, project_id]
         if limit is not None:
             params.append(max(1, int(limit)))
             statement += " LIMIT ?"
         rows = [dict(row) for row in connection.execute(statement, params).fetchall()]
+        if not rows:
+            return rows, total
+        min_cursor = min(int(row.get("last_read_cursor") or 0) for row in rows)
+        event_numbers = [
+            int(event["project_seq"])
+            for event in connection.execute(
+                "SELECT project_seq FROM events "
+                "WHERE project_id = ? AND project_seq > ? ORDER BY project_seq",
+                (project_id, min_cursor),
+            ).fetchall()
+        ]
         for row in rows:
-            # The grouped join yields NULL for a Session with no events, which
-            # is what the correlated MAX() subquery yielded too.
-            row["unread_count"] = int(row.get("unread_count") or 0)
+            # Count actual rows, not latest_seq - cursor: legacy gaps and
+            # cursors beyond the newest event must still give exact counts.
+            row["unread_count"] = len(event_numbers) - bisect_right(
+                event_numbers, int(row.get("last_read_cursor") or 0)
+            )
         return rows, total
 
     def _snapshot(

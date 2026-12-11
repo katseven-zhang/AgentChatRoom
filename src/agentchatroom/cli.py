@@ -515,6 +515,10 @@ def run_submit(args: argparse.Namespace, base_url: str) -> dict[str, Any]:
                     "tests": tests,
                     "commit_hash": str(args.commit or ""),
                     "no_code_change_reason": str(args.no_code_change or ""),
+                    "delivery_mode": str(
+                        getattr(args, "delivery_mode", "git") or "git"
+                    ),
+                    "commit_repo": str(getattr(args, "commit_repo", "") or ""),
                 },
                 authorization=authorization,
             )
@@ -1276,6 +1280,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--commit", default="", help="Commit hash to reference in the report"
     )
     submit.add_argument(
+        "--delivery-mode",
+        choices=["git", "local"],
+        default="git",
+        help="git delivery requires --commit; local records per-file SHA256 without a commit",
+    )
+    submit.add_argument(
+        "--commit-repo",
+        default="",
+        help="Project-relative repository whose commit proves the changed files",
+    )
+    submit.add_argument(
         "--no-code-change", default="", help="Reason when the task changed no code"
     )
     submit.add_argument(
@@ -1467,6 +1482,13 @@ def build_parser() -> argparse.ArgumentParser:
     task_release.add_argument("--session-id")
     task_release.add_argument("--token")
 
+    task_cancel = commands.add_parser("task-cancel", help="Cancel an obsolete task and retain history")
+    task_cancel.add_argument("project_id")
+    task_cancel.add_argument("task_id")
+    task_cancel.add_argument("--reason", required=True)
+    task_cancel.add_argument("--session-id")
+    task_cancel.add_argument("--token")
+
     task_update = commands.add_parser("task-update", help="Update a task")
     task_update.add_argument("project_id")
     task_update.add_argument("task_id")
@@ -1550,6 +1572,14 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("--no-code-change-reason", default="")
     report.add_argument("--test", action="append", required=True, help="COMMAND::EXIT_CODE")
     report.add_argument("--commit", default="")
+    report.add_argument(
+        "--delivery-mode", choices=["git", "local"], default="git",
+        help="local records per-file SHA256 without requiring a commit",
+    )
+    report.add_argument(
+        "--commit-repo", default="",
+        help="Project-relative repository whose commit proves the changed files",
+    )
 
     review = commands.add_parser("review-submit", help="Submit independent review")
     review.add_argument("project_id")
@@ -2220,6 +2250,16 @@ def main(argv: list[str] | None = None) -> None:
                 "token": args.token,
             },
         )
+    elif args.command == "task-cancel":
+        result = call_api(
+            "POST",
+            f"/api/v1/projects/{args.project_id}/tasks/{args.task_id}/cancel",
+            {
+                "reason": args.reason,
+                "session_id": args.session_id or "",
+                "token": args.token or "",
+            },
+        )
     elif args.command == "task-update":
         result = call_api(
             "PATCH",
@@ -2310,6 +2350,8 @@ def main(argv: list[str] | None = None) -> None:
                 "tests": parse_test_evidence(args.test),
                 "commit_hash": args.commit,
                 "no_code_change_reason": args.no_code_change_reason,
+                "delivery_mode": args.delivery_mode,
+                "commit_repo": args.commit_repo,
             },
         )
     elif args.command == "review-submit":

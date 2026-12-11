@@ -251,6 +251,8 @@ def match_registered_projects(
                     same_scope = stored_project_scope(project) == checkout_scope(visible)
                 except (DomainError, OSError):
                     same_scope = False
+                if not same_scope and client_key not in keys:
+                    same_scope = service.matches_contained_project_worktree(project, visible)
             if same_scope or (client_key and client_key in keys):
                 found.append(project)
         for project in found:
@@ -682,18 +684,49 @@ def bootstrap_local_room(
                 )
             )
         if not unique_keys:
-            return BootstrapOutcome(bootstrap_status_payload("project_not_registered"))
+            # A multi-repository workspace may be opened at one of its sibling
+            # repositories, which has no checkout registration of its own. Only
+            # a unique registered multi-repository Project that contains this
+            # root may resume here; anything else keeps the explicit error.
+            fallback = [
+                (candidate, matched_checkout)
+                for candidate, matched_checkout in (
+                    match_registered_projects(service, roots) if roots else []
+                )
+                if service.workspace_spans_repositories(candidate)
+            ]
+            if len(fallback) > 1:
+                return BootstrapOutcome(
+                    bootstrap_status_payload(
+                        "ambiguous_workspace",
+                        details={"candidate_count": len(fallback)},
+                    )
+                )
+            if not fallback:
+                return BootstrapOutcome(
+                    bootstrap_status_payload("project_not_registered")
+                )
+            project, checkout = fallback[0]
+        else:
+            project_key, checkout = next(iter(unique_keys.items()))
+            try:
+                project = service.resolve_project_for_join(
+                    root_path=str(checkout),
+                    registered_project_key=project_key,
+                )
+            except DomainError as error:
+                if error.code.startswith("project_registration"):
+                    return BootstrapOutcome(bootstrap_status_payload("registration_invalid"))
+                return _domain_bootstrap_failure(error)
 
-        project_key, checkout = next(iter(unique_keys.items()))
-        try:
-            project = service.resolve_project_for_join(
-                root_path=str(checkout),
-                registered_project_key=project_key,
-            )
-        except DomainError as error:
-            if error.code.startswith("project_registration"):
-                return BootstrapOutcome(bootstrap_status_payload("registration_invalid"))
-            return _domain_bootstrap_failure(error)
+    # Local stdio resolves the parent checkout registration first. Keep its
+    # Project identity, but inspect the actual advertised linked worktree.
+    if not selected_project_id and not db_matches and len(roots) == 1:
+        visible = _visible_directory(roots[0])
+        if (visible is not None and visible != checkout and
+                service.matches_contained_project_worktree(project, visible)):
+            checkout = visible
+            workspace_candidates = [visible]
 
     file_notices: list[dict[str, Any]] = []
     logical_path = str(project.get("logical_path") or "")
