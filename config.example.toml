@@ -10,6 +10,9 @@ port = 8765
 # 127.0.0.1). Pass --url only to override that derivation.
 # AGENTCHATROOM_URL is not a configuration key.
 mcp_http_enabled = true
+# Set a separate port to enable token-free MCP on 127.0.0.1.
+# For Cloudflare Tunnel with OAuth, use the dedicated [remote].port.
+mcp_local_port = 0
 mcp_http_path = "/mcp"
 mcp_http_stateless = false
 # JSON responses avoid long-lived SSE cleanup races for short tool calls.
@@ -144,3 +147,15 @@ default_theme = "system"
 auto_backup_enabled = false
 auto_backup_interval_seconds = 3600
 auto_backup_max_kept = 10
+
+[remote]
+# OAuth coordinator listener; default disabled. Publish only this loopback port through HTTPS.
+enabled = false
+host = "127.0.0.1"
+port = 8766
+public_base_url = ""
+authorization_ttl_seconds = 600
+access_ttl_seconds = 3600
+refresh_ttl_seconds = 2592000
+max_clients = 100
+max_pending = 100

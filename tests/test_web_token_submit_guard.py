@@ -56,6 +56,12 @@ def _harness(tmp_path: Path) -> Path:
         )
     ]
     body = r"""
+state.pendingHttpSetup = { mode: 'add_project' };
+renderTokenMemberOptions();
+if (!memberSelect.innerHTML.includes('沿用该客户端已有的软件身份')) {
+  throw new Error('incremental onboarding must explain its existing identity');
+}
+state.pendingHttpSetup = null;
 renderTokenMemberOptions('member-missing');
 if (memberSelect.value !== 'member-missing') {
   throw new Error('missing member selection was dropped: ' + memberSelect.value);

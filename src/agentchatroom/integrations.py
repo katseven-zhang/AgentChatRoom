@@ -9,6 +9,7 @@ from typing import Any, Mapping
 
 from .config import Settings, build_service_base_url
 from .credential_bundle import encode_project_credential_bundle
+from .errors import DomainError
 from .http_identity import encode_http_identity_value
 
 
@@ -120,7 +121,7 @@ MCP_CLIENT_PROFILES: dict[str, dict[str, Any]] = {
         "label": "通用（标准 MCP）",
         "vendor": "Standard MCP",
         "format": "json",
-        "config_path_hint": "适用于 OpenCode、Claude Code、Cursor 等其他支持标准 MCP 的客户端；配置文件位置请参考各客户端文档（多为 JSON mcpServers 格式）",
+        "config_path_hint": "当前 Agent 客户端的 MCP 设置（由 Agent 确认实际位置与格式）",
     },
 }
 
@@ -151,7 +152,8 @@ def build_project_coordination_instructions(project: Mapping[str, Any]) -> str:
 - For an assigned task, inspect it with `task_get` or `task_get_by_number`, then use `task_acknowledge`. Use `task_claim` for an unowned eligible task. To resume unfinished work from a disconnected Session of the same software identity, call `task_claim(reclaim=true)` explicitly; reclaim is rejected while the owner is connected. If the old Session cannot be restored but is still considered connected, and the user has asked this conversation to continue that specific task, call `task_claim(takeover=true)` explicitly; it transfers owner and associated leases atomically and revokes the old Session's task/lease write authority. Neither form is automatic or available across software identities. Before editing shared files, acquire an appropriate `lease_acquire` path lease; release it with `lease_release` when the work or handoff ends.
 - After this conversation is summarised, compacted, or restarted, call `room_bootstrap` again and read `connection.room_session`: `restored` means the same Room Session and unchanged task ownership, while `created` means a new Session that inherits no task. Never fabricate the previous binding — an explicit `project_id`, `session_id`, or `token` that differs from the current runtime binding is rejected (`runtime_context_mismatch`), and bootstrap itself is not proof that task ownership was recovered.
 - Resuming work is explicit: prefer `room_bootstrap` restoration of the original Session. With a newly created Session, `task_claim(reclaim=true)` succeeds after the same-identity owner is treated as disconnected; if it is still connected, `task_owner_session_connected` points to `task_claim(takeover=true)` as an explicit, audited alternative, including for ghost heartbeats. Only use live takeover when the user has directed this conversation to continue that task: it preempts a genuinely active parallel Session too. A different software identity or Project is always rejected (`task_reclaim_forbidden`). Never bypass ownership with `task_update(status=todo)`, fabricated IDs, or another Session's token.
-- Except for the separately authorized `task_claim(takeover=true)` path, only the owner's own credentials or an authenticated management request may release, reassign, or rewrite a task. A missing Session credential is not management authority: `task_update` / `task_release` / `task_assign` without owner credentials and without management authorization are rejected (`management_auth_required`). Never copy another Session's token, guess an identity, or use a management-only entry point to take over work.
+- Ordinary task edits, releases and reassignments require the owner's own credentials or an authenticated management request, apart from the separately authorized `task_claim(takeover=true)` path. A missing Session credential is not management authority: `task_update` / `task_release` / `task_assign` without owner credentials and without management authorization are rejected (`management_auth_required`). Never copy another Session's token, guess an identity, or use a management-only entry point to take over work.
+- To retire obsolete work, use `task_cancel(task_id=..., reason=...)` with task-management permission (`task:write` locally, `task:publish` over remote OAuth). This explicit cancellation can retire unowned or another member's unfinished task without claiming it; it records the actor and reason, releases task leases and preserves history. Ordinary `task_update` ownership checks remain unchanged.
 - Post concise progress, decisions, and blockers with `message_post`; acknowledge targeted requests with `message_acknowledge` when appropriate. Every Agent-authored message must include `model_display_name` using the exact model label shown by the client, or `unknown` when the client exposes none.
 - Keep task state accurate with `task_update`. When implementation is ready, submit `work_report` with changed files, checks, and concrete evidence. A Work Report requests verification; it does not complete independent review.
 - When accepting a review task, first confirm the implementation was produced by a different software identity. Read the task contract and Work Report, inspect the actual diff/artifacts, run independent checks, then call `review_submit` with `approved` or `changes_requested` and criterion-level evidence. The implementing identity may not approve its own work. Use `integration_submit` only after required verification and integration are actually complete.
@@ -200,6 +202,8 @@ def _build_streamable_http_toml(
     *,
     client: str,
     identity_env: Mapping[str, str] | None = None,
+    server_name: str = MCP_SERVER_NAME,
+    auth_required: bool = True,
 ) -> str:
     """Build a native HTTP MCP profile without embedding an Agent Token.
 
@@ -209,34 +213,17 @@ def _build_streamable_http_toml(
     """
     identity_headers = _streamable_http_identity_headers(identity_env or {})
     lines = [
-        f"[mcp_servers.{MCP_SERVER_NAME}]",
+        f"[mcp_servers.{server_name}]",
         "enabled = true",
         f"url = {json.dumps(url)}",
     ]
-    if client == "codex":
+    if client == "codex" and auth_required:
         lines.append(f"bearer_token_env_var = {json.dumps(AGENT_TOKEN_ENV_VAR)}")
-        lines.extend(
-            [
-                "",
-                f"[mcp_servers.{MCP_SERVER_NAME}.http_headers]",
-                *(
-                    f"{key} = {json.dumps(value)}"
-                    for key, value in identity_headers.items()
-                ),
-            ]
-        )
-    else:
-        lines.extend(
-            [
-                "",
-                f"[mcp_servers.{MCP_SERVER_NAME}.headers]",
-                f'Authorization = "Bearer ${{{AGENT_TOKEN_ENV_VAR}}}"',
-                *(
-                    f"{key} = {json.dumps(value)}"
-                    for key, value in identity_headers.items()
-                ),
-            ]
-        )
+    headers_table = "http_headers" if client == "codex" else "headers"
+    lines.extend(["", f"[mcp_servers.{server_name}.{headers_table}]"])
+    if client != "codex" and auth_required:
+        lines.append(f'Authorization = "Bearer ${{{AGENT_TOKEN_ENV_VAR}}}"')
+    lines.extend(f"{key} = {json.dumps(value)}" for key, value in identity_headers.items())
     return "\n".join(lines) + "\n"
 
 
@@ -499,6 +486,12 @@ def build_mcp_integration(
         settings.host, settings.port
     )
     remote_url = f"{base_url}{settings.mcp_http_path}"
+    local_http_url = (
+        f"{build_service_base_url('127.0.0.1', settings.mcp_local_port)}{settings.mcp_http_path}"
+        if settings.mcp_local_port
+        else None
+    )
+    local_http_name = f"{MCP_SERVER_NAME}-local"
     bridge_environment = {
         "AGENTCHATROOM_SERVER_URL": remote_url,
         "AGENTCHATROOM_AGENT_TOKEN": AGENT_TOKEN_PLACEHOLDER,
@@ -658,6 +651,25 @@ def build_mcp_integration(
             "streamable_http_config_text": http_config_text,
             "project_instructions_text": project_instructions_text,
         }
+        if local_http_url:
+            if profile["format"] == "json":
+                local_http_config = json.dumps(
+                    {"mcpServers": {local_http_name: {
+                        "url": local_http_url,
+                        "headers": _streamable_http_identity_headers(identity_env),
+                    }}},
+                    ensure_ascii=False,
+                    indent=2,
+                ) + "\n"
+            else:
+                local_http_config = _build_streamable_http_toml(
+                    local_http_url,
+                    client=profile_id,
+                    identity_env=identity_env,
+                    server_name=local_http_name,
+                    auth_required=False,
+                )
+            profiles[profile_id]["local_http_config_text"] = local_http_config
         if project:
             profiles[profile_id]["onboarding_prompts"] = {
                 "local": build_onboarding_prompt(
@@ -737,6 +749,11 @@ def build_mcp_integration(
         ),
         "project_instructions_text": project_instructions_text,
         "transports": {
+            "local_http": {
+                "enabled": local_http_url is not None,
+                "url": local_http_url,
+                "server_name": local_http_name,
+            },
             "local_stdio": {
                 "enabled": True,
                 "server": server,
@@ -772,10 +789,9 @@ def build_mcp_integration(
 # and a secret never goes to the Room. Kept as constants so the onboarding
 # prompt and the issued-credential prompt cannot drift apart on them.
 SERVICE_UNAVAILABLE_LINE = (
-    "AgentChatRoom 服务由用户显式启动；未启动时调用会返回 service_unavailable，"
-    "此时停止并报告，不要自动启动服务或搜索 EXE。"
+    "使用用户已启动的 AgentChatRoom 服务；连接异常时按返回的 required_action 处理。"
 )
-SECRET_HANDLING_LINE = "不要把 Token 发布到 Room、日志或仓库；失败时停止并报告原因，不循环重试。"
+SECRET_HANDLING_LINE = "凭据保存到客户端 MCP 设置；完成后仅反馈连接结果。"
 
 
 def issued_http_config_text(
@@ -845,7 +861,7 @@ def build_issued_credential_prompt(
     project_name: str,
     root_path: str = "",
     project_credentials: list[Mapping[str, Any]],
-    software_identity: Mapping[str, str],
+    software_identity: Mapping[str, str] | None,
     linked_member_name: str = "",
 ) -> dict[str, Any]:
     """The single generator for every prompt handed out after a token is issued.
@@ -859,12 +875,30 @@ def build_issued_credential_prompt(
     """
     if mode not in {"first_setup", "add_project"}:
         raise ValueError("issued-credential prompts cover first_setup and add_project")
+    identity_complete = bool(software_identity) and all(
+        str(software_identity.get(field) or "").strip()
+        for field in ("software_key", "software_name", "software_client")
+    )
+    if (software_identity and not identity_complete) or (
+        not identity_complete and (mode == "first_setup" or linked_member_name)
+    ):
+        raise DomainError(
+            "software_identity_required",
+            "Prompt software identity requires Key, Name and Client together",
+            status_code=422,
+        )
     client_label = str(profile.get("label", profile_id)).strip() or profile_id
     config_hint = resolve_config_path_hint(profile)
-    config_text = issued_http_config_text(
-        profile,
-        project_credentials=project_credentials,
-        software_identity=software_identity,
+    # The existing client owns its identity and configuration. Incremental
+    # onboarding must never manufacture blank identity headers or a connector.
+    encode_project_credential_bundle(project_credentials)
+    config_text = (
+        issued_http_config_text(
+            profile,
+            project_credentials=project_credentials,
+            software_identity=software_identity,
+        )
+        if software_identity else ""
     )
     target_line = (
         f"目标 Project：{project_name}（本地工作区根目录 root_path: {root_path}）"
@@ -899,12 +933,11 @@ def build_issued_credential_prompt(
             "config_text": config_text,
             "prompt": "\n".join(
                 [
-                    "该客户端已配置过 agentchatroom HTTP MCP。请把本次签发的新 Project "
-                    "凭据增量合并进现有配置；不新建第二个 agentchatroom 连接器。",
+                    "请将本项目接入当前 Agent 客户端，更新现有 agentchatroom HTTP MCP 条目。",
                     "",
                     target_line,
                     "",
-                    "本次签发凭据（合并进 acrb.v1 凭据包，不要整体替换）：",
+                    "本次签发凭据：",
                     f"project_name_1={json.dumps(credential['name'], ensure_ascii=False)}",
                     f"project_token_1={json.dumps(credential['token'], ensure_ascii=False)}",
                     f"合并条目：{entry}",
@@ -912,10 +945,13 @@ def build_issued_credential_prompt(
                     linked_identity_line,
                     "",
                     f"1. 打开客户端现有 agentchatroom 条目（配置位置：{config_hint}），"
-                    "保留其 url、Authorization 凭据包与软件身份字段，把上面的 "
-                    f"{entry} 合并进 acrb.v1 凭据包后写回同一条目。",
+                    "保留原 URL、软件身份和其他项目凭据，按项目名称合并本次凭据后写回同一条目。"
+                    "凭据包格式为 acrb.v1. + base64url(UTF-8 紧凑 JSON "
+                    '{\"projects\":[{\"name\":\"项目名\",\"token\":\"acr.…\"}]}'
+                    ")，base64url 去掉末尾 =；Authorization 为 Bearer <完整凭据包>。"
+                    "按当前客户端实际语法保存 JSON 或 TOML 配置。",
                     reload_step,
-                    verify_step + "无法读取本地配置时停止并向用户报告。",
+                    verify_step,
                     "",
                     SERVICE_UNAVAILABLE_LINE,
                     SECRET_HANDLING_LINE,
@@ -938,11 +974,12 @@ def build_issued_credential_prompt(
             [
                 f"请完成 AgentChatRoom HTTP MCP 接入（{mode_label}）。{target_line}。",
                 "",
-                "Project 与 Token 对应关系（按名称保留，不得混用）：",
+                "Project 与 Token 对应关系：",
                 mapping,
                 "",
-                "1. 把下面的 MCP 配置写入客户端（服务器名固定 agentchatroom；"
-                "客户端格式不同时只转换语法，保留 URL、Authorization 与软件身份字段）：",
+                "1. 检查当前客户端的 MCP 设置，按实际格式（JSON、TOML 等）写入下面的通用连接参数。"
+                "服务器名为 agentchatroom，URL、Authorization 与软件身份字段保持所给值；"
+                "已有同名 HTTP 条目时保留其原软件身份和其他项目凭据，合并本次 Project 凭据。",
                 "",
                 config_text.rstrip(),
                 "",

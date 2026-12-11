@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import ipaddress
 import sys
 import threading
 import tomllib
@@ -24,6 +25,7 @@ CONFIG_FILE_SCHEMA: dict[str, dict[str, tuple[type, ...]]] = {
         "host": (str,),
         "port": (int,),
         "mcp_http_enabled": (bool,),
+        "mcp_local_port": (int,),
         "mcp_http_path": (str,),
         "mcp_http_stateless": (bool,),
         "mcp_http_json_response": (bool,),
@@ -36,6 +38,17 @@ CONFIG_FILE_SCHEMA: dict[str, dict[str, tuple[type, ...]]] = {
         "external_base_url": (str,),
         "trusted_proxy_headers": (bool,),
         "trusted_proxy_ips": (str,),
+    },
+    "remote": {
+        "enabled": (bool,),
+        "host": (str,),
+        "port": (int,),
+        "public_base_url": (str,),
+        "authorization_ttl_seconds": (int,),
+        "access_ttl_seconds": (int,),
+        "refresh_ttl_seconds": (int,),
+        "max_clients": (int,),
+        "max_pending": (int,),
     },
     "database": {
         "backend": (str,),
@@ -271,6 +284,7 @@ class Settings:
     host: str = "127.0.0.1"
     port: int = 8765
     mcp_http_enabled: bool = True
+    mcp_local_port: int = 0
     mcp_http_path: str = "/mcp"
     mcp_http_stateless: bool = False
     mcp_http_json_response: bool = True
@@ -299,6 +313,15 @@ class Settings:
     external_base_url: str = ""
     trusted_proxy_headers: bool = True
     trusted_proxy_ips: str = "127.0.0.1"
+    remote_mcp_enabled: bool = False
+    remote_mcp_host: str = "127.0.0.1"
+    remote_mcp_port: int = 8766
+    remote_mcp_public_base_url: str = ""
+    remote_oauth_authorization_ttl_seconds: int = 600
+    remote_oauth_access_ttl_seconds: int = 3600
+    remote_oauth_refresh_ttl_seconds: int = 2592000
+    remote_oauth_max_clients: int = 100
+    remote_oauth_max_pending: int = 100
     database_backend: str = "sqlite"
     database_url_env: str = "AGENTCHATROOM_DATABASE_URL"
     database_pool_min_size: int = 1
@@ -432,6 +455,7 @@ def _merge_toml(path: Path) -> dict[str, Any]:
         "host": raw.get("server", {}).get("host"),
         "port": raw.get("server", {}).get("port"),
         "mcp_http_enabled": raw.get("server", {}).get("mcp_http_enabled"),
+        "mcp_local_port": raw.get("server", {}).get("mcp_local_port"),
         "mcp_http_path": raw.get("server", {}).get("mcp_http_path"),
         "mcp_http_stateless": raw.get("server", {}).get("mcp_http_stateless"),
         "mcp_http_json_response": raw.get("server", {}).get(
@@ -589,6 +613,17 @@ def _merge_toml(path: Path) -> dict[str, Any]:
         ),
         "product_name": raw.get("interface", {}).get("product_name"),
         "default_theme": raw.get("interface", {}).get("default_theme"),
+        **{
+            key: raw.get("remote", {}).get(file_key)
+            for file_key, key in {
+                "enabled": "remote_mcp_enabled", "host": "remote_mcp_host",
+                "port": "remote_mcp_port", "public_base_url": "remote_mcp_public_base_url",
+                "authorization_ttl_seconds": "remote_oauth_authorization_ttl_seconds",
+                "access_ttl_seconds": "remote_oauth_access_ttl_seconds",
+                "refresh_ttl_seconds": "remote_oauth_refresh_ttl_seconds",
+                "max_clients": "remote_oauth_max_clients", "max_pending": "remote_oauth_max_pending",
+            }.items()
+        },
     }
 
 
@@ -632,6 +667,9 @@ def load_settings(
         "mcp_http_enabled": environment_bool(
             "AGENTCHATROOM_MCP_HTTP_ENABLED",
             file_values.get("mcp_http_enabled", True),
+        ),
+        "mcp_local_port": int(
+            os.getenv("AGENTCHATROOM_MCP_LOCAL_PORT", file_values.get("mcp_local_port", 0))
         ),
         "mcp_http_path": os.getenv(
             "AGENTCHATROOM_MCP_HTTP_PATH",
@@ -1023,6 +1061,10 @@ def load_settings(
         raise ValueError("retention sweep interval must be at least 1 second")
     if not 1 <= values["port"] <= 65535:
         raise ValueError("port must be between 1 and 65535")
+    if not 0 <= values["mcp_local_port"] <= 65535:
+        raise ValueError("MCP local port must be between 0 and 65535")
+    if values["mcp_local_port"] and values["mcp_local_port"] == values["port"]:
+        raise ValueError("MCP local port must differ from the main server port")
     if not str(values["host"]).strip():
         raise ValueError("host must not be empty")
     if (
@@ -1180,7 +1222,56 @@ def load_settings(
         raise ValueError("default theme must be system, light, or dark")
     if not 1 <= values["mcp_message_limit"] <= 10:
         raise ValueError("mcp_message_limit must be between 1 and 10")
-    return Settings(**values)
+    remote_fields = {
+        "enabled": ("remote_mcp_enabled", bool, False),
+        "host": ("remote_mcp_host", str, "127.0.0.1"),
+        "port": ("remote_mcp_port", int, 8766),
+        "public_base_url": ("remote_mcp_public_base_url", str, ""),
+        "authorization_ttl_seconds": ("remote_oauth_authorization_ttl_seconds", int, 600),
+        "access_ttl_seconds": ("remote_oauth_access_ttl_seconds", int, 3600),
+        "refresh_ttl_seconds": ("remote_oauth_refresh_ttl_seconds", int, 2592000),
+        "max_clients": ("remote_oauth_max_clients", int, 100),
+        "max_pending": ("remote_oauth_max_pending", int, 100),
+    }
+    for file_key, (key, kind, default) in remote_fields.items():
+        env_key = f"AGENTCHATROOM_{key.upper()}"
+        file_value = file_values.get(key, default)
+        values[key] = (
+            environment_bool(env_key, file_value)
+            if kind is bool else kind(os.getenv(env_key, file_value))
+        )
+    settings = Settings(**values)
+    validate_remote_settings(settings)
+    return settings
+
+
+def validate_remote_settings(settings: Settings) -> None:
+    try:
+        loopback = ipaddress.ip_address(settings.remote_mcp_host).is_loopback
+    except ValueError:
+        loopback = False
+    if not loopback:
+        raise ValueError("remote.host must be a loopback IP; publish through an HTTPS proxy")
+    if not 1 <= settings.remote_mcp_port <= 65535:
+        raise ValueError("remote.port must be between 1 and 65535")
+    if settings.remote_mcp_enabled and settings.remote_mcp_port in (
+        settings.port, settings.mcp_local_port
+    ):
+        raise ValueError("remote.port must differ from the management and local MCP ports")
+    for key in (
+        "remote_oauth_authorization_ttl_seconds", "remote_oauth_access_ttl_seconds",
+        "remote_oauth_refresh_ttl_seconds", "remote_oauth_max_clients", "remote_oauth_max_pending",
+    ):
+        if getattr(settings, key) <= 0:
+            raise ValueError(f"{key} must be positive")
+    url = urlparse(settings.remote_mcp_public_base_url)
+    if settings.remote_mcp_public_base_url and (
+        url.scheme != "https" or not url.hostname or url.username or url.password
+        or url.path not in ("", "/") or url.query or url.fragment
+    ):
+        raise ValueError("remote.public_base_url must be an HTTPS origin without credentials or a path")
+    if settings.remote_mcp_enabled and not settings.remote_mcp_public_base_url:
+        raise ValueError("remote.public_base_url is required when remote.enabled=true")
 
 
 _THREAD_CONFIG_LOCKS: dict[str, threading.Lock] = {}

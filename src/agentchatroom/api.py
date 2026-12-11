@@ -13,19 +13,24 @@ import secrets
 import threading
 import time
 import traceback
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping
 
+from anyio import CancelScope
 from fastapi import FastAPI, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import __version__
-from .config import Settings, build_service_base_url, load_settings, rewrite_config_text
+from .config import Settings, build_service_base_url, load_settings, rewrite_config_text, validate_remote_settings
+from .remote_auth import RemoteOAuthProvider
+from .remote_mcp import RemoteMcpRuntime
 from .database import create_database
 from .desktop import DirectoryPickerUnavailable, pick_directory
 from .errors import DomainError
@@ -456,6 +461,19 @@ class AdminLogin(StrictModel):
     token: str
 
 
+class RemoteSettingsUpdate(StrictModel):
+    enabled: bool
+    host: str
+    port: int
+    public_base_url: str
+
+
+class RemoteAuthorizationDecision(StrictModel):
+    approve: bool
+    verification_code: str = ""
+    display_name: str = ""
+
+
 class ProjectDocumentUpsert(StrictModel):
     doc_key: str
     kind: str
@@ -752,12 +770,19 @@ class AgentLeave(StrictModel):
 class AgentTokenCreate(StrictModel):
     name: str
     member_id: str | None = None
+    source_member_id: str | None = None
     permissions: list[str] | None = None
     expires_in_seconds: int | None = None
 
 
 class AgentTokenRotate(StrictModel):
     expires_in_seconds: int | None = None
+
+
+class TaskCancel(StrictModel):
+    session_id: str = ""
+    token: str = ""
+    reason: str
 
 
 class AgentTokenPermissionsUpdate(StrictModel):
@@ -876,7 +901,7 @@ class McpIssuedPrompt(StrictModel):
     mode: str = "first_setup"
     project_name: str = ""
     project_credentials: list[dict[str, str]]
-    software_identity: dict[str, str]
+    software_identity: dict[str, str] | None = None
     linked_member_name: str = ""
 
 
@@ -1000,6 +1025,8 @@ class WorkReportCreate(StrictModel):
     tests: list[dict[str, Any]]
     commit_hash: str = ""
     no_code_change_reason: str = ""
+    delivery_mode: Literal["git", "local"] = "git"
+    commit_repo: str = ""
 
 
 class ReviewCreate(StrictModel):
@@ -1332,6 +1359,23 @@ def start_auto_backup_worker(
     return worker
 
 
+class LocalMcpListener:
+    def __init__(self, app: ASGIApp, local_app: ASGIApp, port: int) -> None:
+        self.app = app
+        self.local_app = local_app
+        self.address = ("127.0.0.1", port)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # Uvicorn supplies this from the accepted socket. Host and forwarded
+        # headers cannot select the loopback-only adapter on the public port.
+        target = (
+            self.local_app
+            if scope["type"] == "http" and scope.get("server") == self.address
+            else self.app
+        )
+        await target(scope, receive, send)
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -1350,12 +1394,20 @@ def create_app(
     except ImportError:  # pragma: no cover - sse_starlette ships with the MCP SDK
         pass
     resolved = settings or load_settings()
+    if resolved.mcp_local_port and (
+        resolved.mcp_local_port == resolved.port
+        or (resolved.mcp_http_enabled and not resolved.mcp_http_auth_required)
+    ):
+        raise ValueError("Local MCP requires a separate port and authentication on the main MCP listener")
+    validate_remote_settings(resolved)
     resolved_directory_picker = directory_picker or pick_directory
     resolved_local_mcp_configurator = (
         local_mcp_configurator or LocalMcpConfigurator()
     )
     service = AgentChatRoomService(create_database(resolved), resolved)
     service.initialize()
+    remote_provider = RemoteOAuthProvider(service)
+    remote_runtime = RemoteMcpRuntime(service, remote_provider) if resolved.remote_mcp_enabled else None
     management_token = os.getenv(resolved.management_token_env, "")
     if resolved.management_auth_required and len(management_token) < 24:
         raise ValueError(
@@ -1368,7 +1420,8 @@ def create_app(
     mcp_url = f"{base_url}{resolved.mcp_http_path}"
     http_presence_manager = LocalPresenceManager(
         service,
-        enabled=resolved.mcp_http_enabled and resolved.presence_keepalive_enabled,
+        enabled=bool(resolved.mcp_http_enabled or resolved.mcp_local_port)
+        and resolved.presence_keepalive_enabled,
         interval_seconds=resolved.presence_keepalive_interval_seconds,
     )
     mcp_server = create_mcp(
@@ -1386,15 +1439,33 @@ def create_app(
     mcp_http_app = (
         mcp_server.streamable_http_app() if resolved.mcp_http_enabled else None
     )
-    if mcp_http_app is not None:
+    local_server = None
+    local_mcp_app = None
+    if resolved.mcp_local_port:
+        local_server = create_mcp(
+            service,
+            presence=http_presence_manager,
+            host="127.0.0.1",
+            port=resolved.mcp_local_port,
+            streamable_http_path=resolved.mcp_http_path,
+            json_response=resolved.mcp_http_json_response,
+            local_http=True,
+        )
+        local_mcp_app = local_server.streamable_http_app()
+
+    session_managers = [
+        server.session_manager
+        for server, adapter in ((mcp_server, mcp_http_app), (local_server, local_mcp_app))
+        if adapter is not None
+    ]
+    if session_managers:
         # Stateful HTTP clients are expected to terminate their MCP Session.
         # Reap abandoned transports as a bounded fallback so their background
         # presence heartbeat cannot keep an old task owner online forever.
-        mcp_server.session_manager.session_idle_timeout = (
-            resolved.mcp_http_session_idle_timeout_seconds
-        )
+        for session_manager in session_managers:
+            session_manager.session_idle_timeout = resolved.mcp_http_session_idle_timeout_seconds
         http_presence_manager.transport_check = lambda key: http_transport_binding_alive(
-            mcp_server.session_manager, key
+            session_managers, key
         )
         # Task reclaim and lease takeover consult real transport state
         # (tombstones): presence heartbeats alone are display-only.
@@ -1416,28 +1487,32 @@ def create_app(
         # mode an unknown/reaped bookmark is adopted transparently (200, same
         # Room Session when the identity matches), while strict mode lets the
         # spec-compatible 404 plus mcp_session_expired contract through.
-        def _adoption_binding(old_session_id: str, software_key: str):
-            # The presence heartbeat normally retains tombstones while polling
-            # transport liveness; retain here as well so adoption also works
-            # when presence keepalive is disabled.
-            retain_transport_tombstone(old_session_id)
-            return lookup_transport_tombstone(old_session_id, software_key)
+        def recovery(adapter, manager, *, local: bool):
+            def adoption_binding(old_session_id: str, software_key: str):
+                if any(transport_session_active(item, old_session_id) for item in session_managers):
+                    return None
+                retain_transport_tombstone(old_session_id)
+                binding = lookup_transport_tombstone(old_session_id, software_key)
+                return binding if binding is not None and binding.local_http == local else None
 
-        mcp_http_app = with_expired_session_hints(
-            with_session_adoption(
-                mcp_http_app,
-                session_manager=mcp_server.session_manager,
-                enabled=resolved.mcp_http_session_adoption,
-                is_active=lambda transport_id: transport_session_active(
-                    mcp_server.session_manager, transport_id
-                ),
-                lookup_binding=_adoption_binding,
-                adopt_binding=adopt_transport_binding,
-                note_terminated=note_client_terminated_transport,
-                map_limit=resolved.mcp_http_tombstone_limit,
-                map_ttl_seconds=resolved.mcp_http_tombstone_ttl_seconds,
+            return with_expired_session_hints(
+                with_session_adoption(
+                    adapter,
+                    session_manager=manager,
+                    enabled=resolved.mcp_http_session_adoption,
+                    is_active=lambda transport_id: transport_session_active(manager, transport_id),
+                    lookup_binding=adoption_binding,
+                    adopt_binding=adopt_transport_binding,
+                    note_terminated=partial(note_client_terminated_transport, local_http=local),
+                    map_limit=resolved.mcp_http_tombstone_limit,
+                    map_ttl_seconds=resolved.mcp_http_tombstone_ttl_seconds,
+                )
             )
-        )
+
+        if mcp_http_app is not None:
+            mcp_http_app = recovery(mcp_http_app, mcp_server.session_manager, local=False)
+        if local_mcp_app is not None:
+            local_mcp_app = recovery(local_mcp_app, local_server.session_manager, local=True)
 
     auto_backup_stop = threading.Event()
     # Signalled by the management save so a shortened interval is re-evaluated
@@ -1461,13 +1536,16 @@ def create_app(
         )
         try:
             with running_service(resolved):
+                if remote_runtime is not None:
+                    await asyncio.to_thread(remote_runtime.start)
                 http_presence_manager.start()
-                if mcp_http_app is None:
+                async with AsyncExitStack() as stack:
+                    for session_manager in session_managers:
+                        await stack.enter_async_context(session_manager.run())
                     yield
-                else:
-                    async with mcp_server.session_manager.run():
-                        yield
         finally:
+            if remote_runtime is not None:
+                await asyncio.to_thread(remote_runtime.stop)
             http_presence_manager.stop()
             event_hub.stop()
             auto_backup_stop.set()
@@ -1485,6 +1563,8 @@ def create_app(
     )
     app.state.settings = resolved
     app.state.service = service
+    app.state.remote_provider = remote_provider
+    app.state.remote_runtime = remote_runtime
     app.state.mcp_server = mcp_server
     app.state.http_presence_manager = http_presence_manager
     app.state.directory_picker = resolved_directory_picker
@@ -1807,6 +1887,11 @@ def create_app(
                 "streamable_http_mcp_path": resolved.mcp_http_path,
                 "streamable_http_mcp_json_response": resolved.mcp_http_json_response,
                 "streamable_http_mcp_auth_required": resolved.mcp_http_auth_required,
+                "local_http_mcp_url": (
+                    f"{build_service_base_url('127.0.0.1', resolved.mcp_local_port)}{resolved.mcp_http_path}"
+                    if resolved.mcp_local_port
+                    else None
+                ),
                 "sse": True,
                 "cli": True,
                 "room_bootstrap": True,
@@ -2008,6 +2093,40 @@ def create_app(
                 status_code=401,
             )
 
+    @app.get("/api/v1/admin/remote")
+    def remote_status(request: Request) -> dict[str, Any]:
+        _require_management(request)
+        return {**remote_provider.status(), "running": bool(remote_runtime and remote_runtime.server.started),
+                "configuration": {"enabled": resolved.remote_mcp_enabled, "host": resolved.remote_mcp_host,
+                    "port": resolved.remote_mcp_port, "public_base_url": resolved.remote_mcp_public_base_url}}
+
+    @app.put("/api/v1/admin/remote/settings")
+    def remote_settings(request: Request, body: RemoteSettingsUpdate) -> dict[str, Any]:
+        _require_management(request)
+        candidate = replace(resolved, remote_mcp_enabled=body.enabled, remote_mcp_host=body.host,
+                            remote_mcp_port=body.port, remote_mcp_public_base_url=body.public_base_url.rstrip("/"))
+        try:
+            validate_remote_settings(candidate)
+        except ValueError as error:
+            raise DomainError("invalid_remote_configuration", str(error), status_code=422) from error
+        target = resolved.config_path or resolved.data_dir / "config.toml"
+        rewrite_config_text(target, lambda text: upsert_toml_section(text, "remote", {
+            "enabled": candidate.remote_mcp_enabled, "host": candidate.remote_mcp_host,
+            "port": candidate.remote_mcp_port, "public_base_url": candidate.remote_mcp_public_base_url,
+        }))
+        return {"saved": True, "restart_required": True, "configuration": body.model_dump(),
+                "required_action": "restart_the_Room_service_to_apply_configuration_and_environment_overrides"}
+
+    @app.post("/api/v1/admin/remote/authorizations/{request_id}/decision")
+    def remote_decide(request: Request, request_id: str, body: RemoteAuthorizationDecision) -> dict[str, Any]:
+        _require_management(request)
+        return remote_provider.decide(request_id, **body.model_dump())
+
+    @app.post("/api/v1/admin/remote/clients/{client_id}/revoke")
+    def remote_revoke(request: Request, client_id: str) -> dict[str, Any]:
+        _require_management(request)
+        return remote_provider.revoke_client(client_id)
+
     @app.get("/api/v1/admin/backups")
     def list_managed_backups(request: Request) -> dict[str, Any]:
         _require_management(request)
@@ -2086,7 +2205,12 @@ def create_app(
         return service.inspect_repository_candidates(project["root_path"])
 
     @app.put("/api/v1/projects/{project_id}/repository")
-    def select_project_repository(project_id: str, body: RepositorySelection) -> dict[str, Any]:
+    def select_project_repository(
+        request: Request, project_id: str, body: RepositorySelection
+    ) -> dict[str, Any]:
+        # Rebiding which repository a Project identifies with rewrites its scope,
+        # so it is a management decision like every other project mutation.
+        _require_management(request)
         return service.select_project_repository(project_id, body.repository_path)
 
     @app.post("/api/v1/projects", status_code=201)
@@ -2099,9 +2223,15 @@ def create_app(
 
     @app.delete("/api/v1/projects/{project_id}")
     def remove_project(
+        request: Request,
         project_id: str,
         permanent: bool = Query(False),
     ) -> dict[str, Any]:
+        # Archiving or deleting a Room is the most destructive management act in
+        # the API: permanent=True also unlinks checkout registrations. Like the
+        # other destructive routes it names its authority requirement itself
+        # instead of relying only on the global management middleware (#373).
+        _require_management(request)
         if permanent:
             # Which checkouts this Project may own is a domain decision; Session
             # worktrees are caller-reported strings and must not widen the set.
@@ -2141,7 +2271,13 @@ def create_app(
         return service.archive_project(project_id)
 
     @app.patch("/api/v1/projects/{project_id}")
-    def update_project(project_id: str, body: ProjectUpdate) -> dict[str, Any]:
+    def update_project(
+        request: Request, project_id: str, body: ProjectUpdate
+    ) -> dict[str, Any]:
+        # Renaming a Project rewrites its coordination instructions on every
+        # checkout, so the route carries the same management contract as DELETE
+        # (#373).
+        _require_management(request)
         if body.name is not None:
             current = service.get_project(project_id)
             validate_project_coordination_instructions(current["root_path"])
@@ -2208,6 +2344,11 @@ def create_app(
                 project_id, include_revoked=include_revoked
             )
         }
+
+    @app.get("/api/v1/projects/{project_id}/onboarding-members")
+    def onboarding_members(request: Request, project_id: str) -> dict[str, Any]:
+        _require_management(request)
+        return {"members": service.list_onboarding_members(project_id)}
 
     @app.post("/api/v1/projects/{project_id}/members", status_code=201)
     def create_project_member(
@@ -2312,7 +2453,9 @@ def create_app(
                 yield ": connected\n\n"
                 interval = max(0.01, resolved.sse_poll_interval_seconds)
                 while not await request.is_disconnected():
-                    item = subscriber.get(interval)
+                    # Queue.get waits for the entire idle interval. Waiting on
+                    # the ASGI loop serializes all HTTP/MCP requests behind SSE.
+                    item = await asyncio.to_thread(subscriber.get, interval)
                     if item is CLOSED:
                         break
                     if item is TIMEOUT:
@@ -2341,8 +2484,14 @@ def create_app(
                     yield f"id: {cursor}\nevent: room_event\ndata: {payload}\n\n"
                     await asyncio.sleep(0)
             finally:
-                event_hub.unsubscribe(subscriber)
-                release_slot()
+                try:
+                    # The last unsubscribe can join the poller. Finish cleanup
+                    # even inside StreamingResponse's cancelled task group,
+                    # without moving that blocking join onto the event loop.
+                    with CancelScope(shield=True):
+                        await asyncio.to_thread(event_hub.unsubscribe, subscriber)
+                finally:
+                    release_slot()
 
         class _EnsureCloseStreamingResponse(StreamingResponse):
             """Always aclose the body iterator so generator finally runs, then
@@ -2401,8 +2550,9 @@ def create_app(
 
     @app.post("/api/v1/projects/{project_id}/agent-tokens", status_code=201)
     def issue_agent_token(
-        project_id: str, body: AgentTokenCreate
+        request: Request, project_id: str, body: AgentTokenCreate
     ) -> dict[str, Any]:
+        _require_management(request)
         return service.issue_agent_token(project_id, **body.model_dump())
 
     @app.delete(
@@ -2947,6 +3097,19 @@ def create_app(
             request_id=request.state.idempotency_request_id,
         )
 
+    @app.post("/api/v1/projects/{project_id}/tasks/{task_id}/cancel")
+    def cancel_task(
+        request: Request, project_id: str, task_id: str, body: TaskCancel,
+    ) -> dict[str, Any]:
+        management = not body.session_id.strip()
+        if management:
+            _require_management(request)
+        return service.cancel_task(
+            project_id, task_id, **body.model_dump(),
+            management_authorized=management,
+            request_id=request.state.idempotency_request_id,
+        )
+
     @app.get("/api/v1/projects/{project_id}/leases")
     def list_leases(project_id: str, include_inactive: bool = False) -> dict[str, Any]:
         return {"leases": service.list_leases(project_id, include_inactive=include_inactive)}
@@ -3185,5 +3348,7 @@ def create_app(
 
     if mcp_http_app is not None:
         app.mount("/", mcp_http_app, name="mcp")
+    if local_mcp_app is not None:
+        app.add_middleware(LocalMcpListener, local_app=local_mcp_app, port=resolved.mcp_local_port)
 
     return app

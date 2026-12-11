@@ -2327,6 +2327,11 @@ button.event-id {
   overflow-wrap: anywhere;
 }
 
+.evidence-block .evidence-hash {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  word-break: break-all;
+}
+
 #panel-reviews .section-heading h3 {
   font-size: var(--fs-md);
   line-height: var(--lh-tight);
@@ -2907,7 +2912,8 @@ dialog::backdrop {
   max-width: 100%;
 }
 
-.http-token-guide[hidden] {
+.http-token-guide[hidden],
+.http-token-guide .integration-cta[hidden] {
   display: none;
 }
 
@@ -3401,6 +3407,15 @@ dialog > .toast-region .toast.error {
 
   .integration-heading {
     align-items: flex-start;
+  }
+
+  .http-token-guide .integration-heading {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .http-token-guide .integration-cta {
+    width: 100%;
   }
 
   .integration-chooser {

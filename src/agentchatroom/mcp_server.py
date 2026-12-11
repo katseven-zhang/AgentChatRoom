@@ -175,10 +175,15 @@ class ServiceBoundToolManager(CompatibleToolManager):
         self,
         service_provider: ServiceProvider | None = None,
         presence: LocalPresenceManager | None = None,
+        local_http: bool = False,
     ) -> None:
         super().__init__()
         self.service_provider = service_provider
         self.presence = presence
+        self.local_http = local_http
+        self._bootstrap_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
 
     async def call_tool(
         self,
@@ -192,11 +197,16 @@ class ServiceBoundToolManager(CompatibleToolManager):
         http_identity_token = None
         presence_token = None
         restore_token = None
+        local_project_token = None
         leave_succeeded = False
         try:
             session_key = mcp_session_key(context)
         except DomainError as error:
             return {"ok": False, **error.as_dict()}
+        bootstrap_lock = None
+        if self.local_http and name == "room_bootstrap":
+            bootstrap_lock = self._bootstrap_locks.setdefault(session_key, asyncio.Lock())
+            await bootstrap_lock.acquire()
         key_token = _active_binding_key.set(session_key)
         previous_binding = _runtime_binding.get()
         if self.service_provider is not None:
@@ -215,6 +225,28 @@ class ServiceBoundToolManager(CompatibleToolManager):
             forwarded = dict(arguments or {})
             restored = get_runtime_binding(session_key)
             _runtime_binding.set(restored)
+            if self.local_http and name != "room_bootstrap":
+                if restored is None:
+                    raise DomainError(
+                        "session_expired",
+                        "Call room_bootstrap with the registered Project name",
+                        status_code=401,
+                        details={"required_action": "call_room_bootstrap"},
+                    )
+                identity = _software_identity_from_http(context)
+                if identity is None or identity[0] != restored.software_key:
+                    raise DomainError(
+                        "software_identity_mismatch",
+                        "Use the software identity configured at bootstrap",
+                        status_code=403,
+                    )
+                if name == "room_join":
+                    raise DomainError(
+                        "room_join_not_supported_for_credential_bundle",
+                        "Local HTTP MCP uses room_bootstrap with a Project name",
+                        status_code=409,
+                        details={"required_action": "call_room_bootstrap_with_project_name"},
+                    )
             with _session_bindings_lock:
                 invalidated = session_key in _session_bindings and restored is None
             if invalidated and name != "room_bootstrap":
@@ -234,36 +266,55 @@ class ServiceBoundToolManager(CompatibleToolManager):
                     # still finds no binding here and has to bootstrap again.
                     restored = lookup_pending_restore(session_key)
                 access = get_access_token() if self.service_provider is not None else None
-                bundled_project_id = None
+                selected_project_id = None
                 uses_bundle = bool(
                     access is not None
                     and (access.claims or {}).get("credential_bundle")
                 )
                 if uses_bundle:
-                    bundled_project_id = _bundle_project_for_name(
+                    selected_project_id = _bundle_project_for_name(
                         access,
                         str(forwarded.get("project_name") or ""),
                     )
-                    if restored is not None and restored.project_id != bundled_project_id:
-                        raise DomainError(
-                            "project_session_rebind_forbidden",
-                            "This MCP Session is already bound to another Project; open a new client task Session",
-                            status_code=409,
-                        )
+                if self.local_http:
+                    selected_project_id = await asyncio.to_thread(
+                        _local_http_project_for_name,
+                        get_service(),
+                        str(forwarded.get("project_name") or ""),
+                    )
+                    local_project_token = _local_http_project.set(selected_project_id)
+                if (
+                    selected_project_id
+                    and restored is not None
+                    and restored.project_id != selected_project_id
+                ):
+                    raise DomainError(
+                        "project_session_rebind_forbidden",
+                        "This MCP Session is already bound to another Project; open a new client task Session",
+                        status_code=409,
+                    )
                 # Rebinding fails closed from here: no tool may act on a workspace
                 # the client can no longer show.
                 persist_runtime_binding(session_key, None)
                 _runtime_binding.set(None)
                 try:
-                    roots = await collect_mcp_workspace_roots(
+                    roots = [] if self.local_http else await collect_mcp_workspace_roots(
                         context,
                         timeout_seconds=get_service().settings.mcp_roots_timeout_seconds,
                         required=not uses_bundle,
-                        allow_home_placeholder=bool(uses_bundle and bundled_project_id),
+                        allow_home_placeholder=bool(uses_bundle and selected_project_id),
                     )
                     http_identity = None
                     if self.service_provider is not None:
                         http_identity = _software_identity_from_http(context)
+                    if self.local_http and restored is not None and (
+                        http_identity is None or restored.software_key != http_identity[0]
+                    ):
+                        raise DomainError(
+                            "software_identity_mismatch",
+                            "Use the software identity configured at bootstrap",
+                            status_code=403,
+                        )
                 except DomainError:
                     # The attempt never reached the domain -- the client could not
                     # answer the roots question, or the identity read failed -- so it
@@ -313,6 +364,8 @@ class ServiceBoundToolManager(CompatibleToolManager):
                     # record that only existed to survive a preparation failure has
                     # no job left and must not outlive the binding it restored.
                     drop_pending_restore(session_key)
+                elif self.local_http:
+                    retain_pending_restore(session_key, restored)
             elif name == "session_leave":
                 # Only a leave the domain actually accepted may destroy the binding.
                 # The tool answers a rejection with a normal `ok: False` envelope, so
@@ -337,6 +390,10 @@ class ServiceBoundToolManager(CompatibleToolManager):
                 _retain_session_leave_binding(payload)
             return payload
         finally:
+            if bootstrap_lock is not None:
+                bootstrap_lock.release()
+            if local_project_token is not None:
+                _local_http_project.reset(local_project_token)
             if http_identity_token is not None:
                 _bootstrap_http_identity.reset(http_identity_token)
             if roots_token is not None:
@@ -667,7 +724,9 @@ def _tombstone_is_replayable(binding: RuntimeBinding) -> bool:
         return True
 
 
-def note_client_terminated_transport(transport_session_id: str) -> None:
+def note_client_terminated_transport(
+    transport_session_id: str, *, local_http: bool | None = None
+) -> None:
     """Record that the client explicitly deleted this transport session.
 
     An MCP ``DELETE`` is the one unambiguous "I will not replay this id"
@@ -677,6 +736,11 @@ def note_client_terminated_transport(transport_session_id: str) -> None:
     if not transport_session_id:
         return
     with _session_bindings_lock:
+        entry = _transport_tombstones.get(transport_session_id)
+        binding = _session_bindings.get(f"{HTTP_TRANSPORT_KEY_PREFIX}{transport_session_id}")
+        binding = binding or (entry[0] if entry is not None else None)
+        if local_http is not None and binding is not None and binding.local_http != local_http:
+            return
         _client_terminated_transports[transport_session_id] = time.monotonic()
         _transport_tombstones.pop(transport_session_id, None)
 
@@ -828,7 +892,7 @@ def session_transport_state(project_id: str, session_id: str) -> str:
     return "unknown"
 
 
-def http_transport_binding_alive(session_manager: Any, session_key: str) -> bool:
+def http_transport_binding_alive(session_managers: Any, session_key: str) -> bool:
     """Check a stateful HTTP binding against the SDK's active transport map.
 
     A binding whose transport is gone is retained as a tombstone instead of being
@@ -838,7 +902,7 @@ def http_transport_binding_alive(session_manager: Any, session_key: str) -> bool
     if not session_key.startswith(HTTP_TRANSPORT_KEY_PREFIX):
         return transport_binding_alive(session_key)
     http_session_id = session_key[len(HTTP_TRANSPORT_KEY_PREFIX) :]
-    if transport_session_active(session_manager, http_session_id):
+    if any(transport_session_active(manager, http_session_id) for manager in session_managers):
         return True
     retain_transport_tombstone(http_session_id)
     return False
@@ -1098,6 +1162,7 @@ def _new_mcp(
     json_response: bool = True,
     token_verifier: TokenVerifier | None = None,
     auth: AuthSettings | None = None,
+    local_http: bool = False,
 ) -> FastMCP:
     server = FastMCP(
         "AgentChatRoom",
@@ -1110,7 +1175,7 @@ def _new_mcp(
         token_verifier=token_verifier,
         auth=auth,
     )
-    server._tool_manager = ServiceBoundToolManager(service_provider, presence)
+    server._tool_manager = ServiceBoundToolManager(service_provider, presence, local_http)
     return server
 
 mcp = _new_mcp()
@@ -1288,6 +1353,29 @@ def _bundle_project_for_name(access: AccessToken, project_name: str) -> str:
             },
         )
     return matches[0]
+
+
+_local_http_project: ContextVar[str | None] = ContextVar("local_http_project", default=None)
+
+
+def _local_http_project_for_name(service: AgentChatRoomService, name: str) -> str:
+    requested = name.strip()
+    if not requested:
+        raise DomainError(
+            "project_name_required",
+            "Local HTTP MCP requires a registered Project name",
+            status_code=409,
+            details={"required_action": "call_room_bootstrap_with_project_name"},
+        )
+    matches = [project for project in service.list_projects() if project["name"] == requested]
+    if len(matches) != 1:
+        raise DomainError(
+            "ambiguous_project_name" if matches else "project_not_registered",
+            "Select a unique registered Project by name",
+            status_code=409 if matches else 404,
+            details={"required_action": "open_matching_workspace_or_select_matching_project"},
+        )
+    return str(matches[0]["id"])
 
 
 def _current_access_uses_bundle() -> bool:
@@ -1504,7 +1592,8 @@ def room_bootstrap(model: str = "", project_name: str = "") -> dict[str, Any]:
         }
     software_key, software_name, client = identity
     access = get_access_token() if bound else None
-    selected_project_id = (
+    local_project_id = _local_http_project.get()
+    selected_project_id = local_project_id or (
         _bundle_project_for_name(access, project_name)
         if access is not None and (access.claims or {}).get("credential_bundle")
         else None
@@ -1540,6 +1629,7 @@ def room_bootstrap(model: str = "", project_name: str = "") -> dict[str, Any]:
         selected_project_id=selected_project_id,
         credential_id=selected_credential_id,
         restore_binding=_bootstrap_restore_binding.get(),
+        local_http=local_project_id is not None,
     )
     if outcome.binding is None:
         payload = dict(outcome.public)
@@ -2602,6 +2692,23 @@ def task_update(
 
 
 @mcp.tool()
+def task_cancel(
+    project_id: str = "", task_id: str = "", session_id: str = "",
+    token: str = "", reason: str = "", request_id: str = "",
+) -> dict[str, Any]:
+    """Cancel an obsolete task with task:write and a reason; preserve its history."""
+    try:
+        _authorize_remote(project_id, "task:write")
+    except DomainError as error:
+        return {"ok": False, **error.as_dict()}
+    return _tool_result(
+        get_service().cancel_task, project_id, task_id,
+        session_id=session_id, token=token, reason=reason,
+        request_id=_mcp_request_id(request_id),
+    )
+
+
+@mcp.tool()
 def lease_acquire(
     project_id: str = "",
     session_id: str = "",
@@ -2672,9 +2779,17 @@ def work_report(
     tests: list[TestEvidence] | None = None,
     commit_hash: str = "",
     no_code_change_reason: str = "",
+    delivery_mode: str = "git",
+    commit_repo: str = "",
     request_id: str = "",
 ) -> dict[str, Any]:
-    """Submit test evidence plus changed files or an explicit no-code reason."""
+    """Submit test evidence plus changed files or an explicit no-code reason.
+
+    ``delivery_mode=local`` records a non-Git delivery (deploy trees, build
+    outputs, non-Git test directories) with per-file SHA256 evidence instead of
+    requiring a commit. ``commit_repo`` names another repository inside the
+    registered workspace whose commit proves the changed files.
+    """
     try:
         _authorize_remote(project_id, "task:write")
     except DomainError as error:
@@ -2690,6 +2805,8 @@ def work_report(
         tests=tests or [],
         commit_hash=commit_hash,
         no_code_change_reason=no_code_change_reason,
+        delivery_mode=delivery_mode,
+        commit_repo=commit_repo,
         request_id=_mcp_request_id(request_id),
     )
 
@@ -2937,6 +3054,7 @@ def create_mcp(
     stateless_http: bool = False,
     json_response: bool = True,
     auth_required: bool = False,
+    local_http: bool = False,
     issuer_url: str = "http://127.0.0.1",
     resource_server_url: str = "http://127.0.0.1/mcp",
 ) -> FastMCP:
@@ -2961,6 +3079,7 @@ def create_mcp(
         json_response=json_response,
         token_verifier=verifier,
         auth=auth,
+        local_http=local_http,
     )
     for tool in mcp._tool_manager.list_tools():
         server.add_tool(
