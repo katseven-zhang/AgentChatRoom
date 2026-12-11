@@ -24,6 +24,7 @@ CONFIG_FILE_SCHEMA: dict[str, dict[str, tuple[type, ...]]] = {
         "host": (str,),
         "port": (int,),
         "mcp_http_enabled": (bool,),
+        "mcp_local_port": (int,),
         "mcp_http_path": (str,),
         "mcp_http_stateless": (bool,),
         "mcp_http_json_response": (bool,),
@@ -271,6 +272,7 @@ class Settings:
     host: str = "127.0.0.1"
     port: int = 8765
     mcp_http_enabled: bool = True
+    mcp_local_port: int = 0
     mcp_http_path: str = "/mcp"
     mcp_http_stateless: bool = False
     mcp_http_json_response: bool = True
@@ -432,6 +434,7 @@ def _merge_toml(path: Path) -> dict[str, Any]:
         "host": raw.get("server", {}).get("host"),
         "port": raw.get("server", {}).get("port"),
         "mcp_http_enabled": raw.get("server", {}).get("mcp_http_enabled"),
+        "mcp_local_port": raw.get("server", {}).get("mcp_local_port"),
         "mcp_http_path": raw.get("server", {}).get("mcp_http_path"),
         "mcp_http_stateless": raw.get("server", {}).get("mcp_http_stateless"),
         "mcp_http_json_response": raw.get("server", {}).get(
@@ -632,6 +635,9 @@ def load_settings(
         "mcp_http_enabled": environment_bool(
             "AGENTCHATROOM_MCP_HTTP_ENABLED",
             file_values.get("mcp_http_enabled", True),
+        ),
+        "mcp_local_port": int(
+            os.getenv("AGENTCHATROOM_MCP_LOCAL_PORT", file_values.get("mcp_local_port", 0))
         ),
         "mcp_http_path": os.getenv(
             "AGENTCHATROOM_MCP_HTTP_PATH",
@@ -1023,6 +1029,10 @@ def load_settings(
         raise ValueError("retention sweep interval must be at least 1 second")
     if not 1 <= values["port"] <= 65535:
         raise ValueError("port must be between 1 and 65535")
+    if not 0 <= values["mcp_local_port"] <= 65535:
+        raise ValueError("MCP local port must be between 0 and 65535")
+    if values["mcp_local_port"] and values["mcp_local_port"] == values["port"]:
+        raise ValueError("MCP local port must differ from the main server port")
     if not str(values["host"]).strip():
         raise ValueError("host must not be empty")
     if (

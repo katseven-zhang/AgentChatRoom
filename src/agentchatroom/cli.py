@@ -20,6 +20,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import socket
+
 import uvicorn
 
 from .api import create_app
@@ -1707,14 +1709,20 @@ def main(argv: list[str] | None = None) -> None:
                 "Non-loopback server binding requires management authentication"
             )
         app = create_app(effective_settings)
-        uvicorn.run(
-            app,
+        server_options = dict(
             host=host,
             port=port,
             proxy_headers=effective_settings.trusted_proxy_headers,
             forwarded_allow_ips=effective_settings.trusted_proxy_ips,
             access_log=access_log_enabled(),
         )
+        if effective_settings.mcp_local_port:
+            config = uvicorn.Config(app, **server_options)
+            with socket.create_server(("127.0.0.1", effective_settings.mcp_local_port)) as local_socket:
+                with config.bind_socket() as main_socket:
+                    uvicorn.Server(config).run(sockets=[main_socket, local_socket])
+        else:
+            uvicorn.run(app, **server_options)
         return
     if args.command == "stop":
         result = stop_detached_server(load_settings(args.config))

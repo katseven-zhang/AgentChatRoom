@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+from contextlib import AsyncExitStack
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -59,6 +60,104 @@ def _boot(service, *, key, name, client, **kwargs):
         model="unknown",
         **kwargs,
     )
+
+
+@pytest.mark.asyncio
+async def test_local_http_onboards_three_projects_without_tokens(settings, tmp_path):
+    with socket.create_server(("127.0.0.1", 0)) as public_socket, socket.create_server(
+        ("127.0.0.1", 0)
+    ) as local_socket:
+        public_port = public_socket.getsockname()[1]
+        local_port = local_socket.getsockname()[1]
+        settings = replace(settings, port=public_port, mcp_local_port=local_port, mcp_http_auth_required=True)
+        app = create_app(settings)
+        service = app.state.service
+        projects = []
+        for name in ("传奇源码研究", "TokenMonitor", "第三个项目"):
+            workspace = tmp_path / name
+            workspace.mkdir()
+            projects.append(service.create_project(root_path=str(workspace), name=name))
+        server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
+        server_task = asyncio.create_task(server.serve(sockets=[public_socket, local_socket]))
+        headers = {
+            mcp_server.SOFTWARE_KEY_HEADER: "local-test-installation",
+            mcp_server.SOFTWARE_NAME_HEADER: "Local test agent",
+            mcp_server.SOFTWARE_CLIENT_HEADER: "test-local-http",
+        }
+
+        async def wrong_roots(_context):
+            pytest.fail("Named loopback bootstrap uses the registered root")
+
+        try:
+            async with asyncio.timeout(10):
+                while not server.started:
+                    await asyncio.sleep(0.02)
+            local_base = f"http://127.0.0.1:{local_port}"
+            public_base = f"http://127.0.0.1:{public_port}"
+            async with AsyncExitStack() as stack:
+                http = await stack.enter_async_context(httpx.AsyncClient(headers=headers, timeout=5))
+                raw_headers = {"Accept": "application/json, text/event-stream"}
+                response = await http.post(
+                    f"{public_base}/mcp",
+                    headers={**raw_headers, "Host": f"127.0.0.1:{local_port}"},
+                    json={"jsonrpc": "2.0", "id": 0, "method": "tools/list"},
+                )
+                assert response.status_code == 401
+                assert (await http.get(f"{local_base}/api/v1/projects")).status_code == 404
+                origin_probe = await http.post(
+                    f"{local_base}/mcp",
+                    headers={**raw_headers, "Origin": "https://other.example"},
+                    json={"jsonrpc": "2.0", "id": 0, "method": "tools/list"},
+                )
+                assert origin_probe.status_code == 403
+                response = await http.get(
+                    f"{public_base}/api/v1/projects/{projects[0]['id']}/integrations/mcp"
+                )
+                generated = response.json()
+                assert generated["transports"]["local_http"]["url"] == f"{local_base}/mcp"
+                assert "bearer_token_env_var" not in generated["profiles"]["codex"]["local_http_config_text"]
+                assert "Authorization" not in generated["profiles"]["generic"]["local_http_config_text"]
+
+                async def connect():
+                    reader, writer, _ = await stack.enter_async_context(
+                        streamable_http_client(f"{local_base}/mcp", http_client=http)
+                    )
+                    client = await stack.enter_async_context(
+                        ClientSession(reader, writer, list_roots_callback=wrong_roots)
+                    )
+                    await client.initialize()
+                    return client
+
+                sessions = [await connect() for _ in projects]
+                before = _parse_tool(await sessions[0].call_tool("member_list", {"project_id": projects[0]["id"]}))
+                assert before["error"]["code"] == "session_expired"
+                unregistered = _parse_tool(await sessions[0].call_tool("room_bootstrap", {"project_name": "Missing"}))
+                assert unregistered["error"]["code"] == "project_not_registered"
+                bindings = []
+                for client, project in zip(sessions, projects, strict=True):
+                    outcome = _parse_tool(await client.call_tool("room_bootstrap", {"project_name": project["name"]}))
+                    assert outcome["ok"], outcome
+                    assert outcome["result"]["project"]["id"] == project["id"]
+                    bindings.append(outcome["result"]["session"]["id"])
+
+                switched = _parse_tool(await sessions[0].call_tool("room_bootstrap", {"project_name": projects[1]["name"]}))
+                assert switched["error"]["code"] == "project_session_rebind_forbidden"
+                wrong_project = _parse_tool(await sessions[0].call_tool("member_list", {"project_id": projects[1]["id"]}))
+                assert wrong_project["error"]["code"] == "runtime_context_mismatch"
+                assert _parse_tool(await sessions[0].call_tool("room_sync", {}))["ok"]
+                restored = _parse_tool(await sessions[0].call_tool("room_bootstrap", {"project_name": projects[0]["name"]}))
+                assert restored["result"]["connection"]["room_session"] == "restored"
+                assert restored["result"]["session"]["id"] == bindings[0]
+                with service.database.connect() as db:
+                    for session_id in bindings:
+                        row = db.execute(
+                            "SELECT credential_id, token_expires_at FROM agent_sessions WHERE id=?", (session_id,)
+                        ).fetchone()
+                        assert not row["credential_id"]
+                        assert row["token_expires_at"] == ""
+        finally:
+            server.should_exit = True
+            await server_task
 
 
 def test_http_identity_recovers_legacy_utf8_header_bytes():

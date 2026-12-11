@@ -424,7 +424,15 @@ Web「接入 Agent」向导只提供 **HTTP 直连**。首次配置直接签发�
 
 每个底层 Agent Token 仍是项目作用域。多项目包仅负责把它们放进同一个 MCP 配置；每个客户端任务创建自己的 MCP Session 并绑定一项。A、B 可同时在线，一个 Session 绑定 A 后尝试改绑 B 返回 `project_session_rebind_forbidden`；显式传入 B 的 `project_id` 写入也会被当前绑定拒绝。Token A 吊销或到期只禁用 A，包中仍有效的 Token B 可以继续使用。吊销与到期在三条接入路径上语义一致：`join_room` 在用 `credential_id` 开会话前与鉴权调用共用同一处存活判断，REST、MCP、CLI 对同一失败都返回 `project_credential_revoked`（`required_action=issue_new_project_token_and_update_bundle`）或 `project_credential_expired`（`required_action=renew_project_token`），而不是各自一套错误码；`GET /api/v1/projects/{id}/agent-tokens` 是凭据清单，要求管理鉴权，不匿名可读。签发时的 `permissions` 区分“未提供”和“显式空列表”：只有省略该字段才落到默认权限集（`AGENT_PERMISSIONS - audit:read`），显式传 `[]` 与包含未知权限一样被拒绝（`invalid_agent_permissions`，`required_action=pass_supported_permissions_or_omit_the_field`），不会被悄悄反转成全部默认授权；`POST` 签发与 `PATCH .../permissions` 更新对同一输入给出同一个错误码，`credential.issued` 事件记录的权限集就是调用方实际请求的集合。
 
-多项目 bootstrap 同时使用“配置中的 Project 名称”和客户端能力完成绑定。客户端声明 MCP roots 能力时，服务端必须把实际 workspace root 匹配到该名称对应的 Project；名称与工作区不一致返回 `project_workspace_mismatch`，不会创建 Session，也不会登记错误 Workspace。客户端没有 roots 能力时，单机服务只在该 Token 已选定 Project 且数据库保存的 `project.root_path` 当前确实存在时，才把这一服务端已登记根目录注册为 Session Workspace；路径不存在则失败，不创建无 Workspace 的死锁 Session。生成的接入提示词固定写出本工作区的 `project_name` 参数。
+带凭据的多项目 bootstrap 同时使用配置中的 Project 名称和客户端能力完成绑定。客户端声明 MCP roots 能力时，服务端必须把实际 workspace root 匹配到该名称对应的 Project；名称与工作区不一致返回 `project_workspace_mismatch`，不会创建 Session，也不会登记错误 Workspace。客户端没有 roots 能力时，单机服务只在该 Token 已选定 Project 且数据库保存的 `project.root_path` 当前确实存在时，才把这一服务端已登记根目录注册为 Session Workspace；路径不存在则失败，不创建无 Workspace 的死锁 Session。生成的接入提示词固定写出本工作区的 `project_name` 参数。
+
+#### 本机 HTTP 按项目名接入
+
+将 `[server].mcp_local_port` 设为与主端口不同的可用端口，再重启服务。默认值 `0` 关闭本机入口，环境变量 `AGENTCHATROOM_MCP_LOCAL_PORT` 优先于配置文件。入口固定监听 `127.0.0.1`，使用与主入口相同的 MCP 路径。Cloudflare Tunnel 的目标使用带认证的主端口。
+
+在 Project 页面打开「接入 Agent」，选择「本机免 Token」，复制首次接入提示词。每个客户端在同一台电脑配置一次本机 MCP，沿用稳定的软件身份。后续每个工作区只需要在新对话调用 `room_bootstrap(project_name="已登记的 Project 名称")`。同名 Project 必须先在管理端消除歧义。服务端将会话绑定到该 Project 并采用其现存的本机根目录，客户端 roots 不参与本机入口的选择。能访问回环端口的本机进程可以选择任意已登记且根目录可用的 Project。浏览器来源由 MCP 的回环监听 Origin 校验处理。
+
+本机 HTTP Room Session 使用仅在服务端内存保存的内部凭据，无固定凭据到期时间。传输回收、在线状态和文件租约仍按既有规则计算。客户端重试时若携带同一进程仍能识别的传输标识，可恢复原 Room Session。服务重启或客户端建立全新传输后，按项目名重新 bootstrap，原任务通过既有 reclaim 流程恢复。
 
 Project 名称缺失或写错时，错误 details 返回当前凭据包中可用的 `available_project_names` 和全部已配置的 `configured_project_names`，供 Agent 按已有名称重试。某个 Project Token 已过期时返回 `project_credential_expired` 并要求续期；已吊销时返回 `project_credential_revoked` 并要求重新签发和更新凭据包。即使包内全部 Project Token 都已失效，MCP 仍允许建立一个零权限诊断连接，只能获得上述 bootstrap 恢复动作，不能创建 Room Session 或执行项目读写。
 

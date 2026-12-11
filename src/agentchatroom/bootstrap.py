@@ -69,6 +69,7 @@ class RuntimeBinding:
     # Kept so an existing runtime can restore its Session without a new join.
     role: str = ""
     model: str = "unknown"
+    local_http: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -413,6 +414,7 @@ def _ready_outcome(
     notices: list[dict[str, Any]],
     room_session: str,
     process_connected: bool = True,
+    local_http: bool = False,
 ) -> BootstrapOutcome:
     """Build the ready payload plus the in-memory binding for one Session.
 
@@ -462,6 +464,7 @@ def _ready_outcome(
             conversation_synced=True,
             role=role or "",
             model=model or "unknown",
+            local_http=local_http,
         ),
     )
 
@@ -525,6 +528,7 @@ def restore_runtime_binding(
         ],
         room_session="restored",
         process_connected=process_connected,
+        local_http=binding.local_http,
     )
 
 
@@ -546,6 +550,7 @@ def bootstrap_local_room(
     credential_id: str | None = None,
     restore_binding: RuntimeBinding | None = None,
     process_connected: bool = True,
+    local_http: bool = False,
 ) -> BootstrapOutcome:
     current_identity = (software_key, software_name, client)
     if loaded_identity is not None and loaded_identity != current_identity:
@@ -832,6 +837,7 @@ def bootstrap_local_room(
             host_id=registered["host"]["id"] if registered else None,
             workspace_id=registered["workspace"]["id"] if registered else None,
             credential_id=credential_id,
+            persistent_session=local_http,
         )
         if credential_id:
             member_id = str(
@@ -893,6 +899,7 @@ def bootstrap_local_room(
         notices=notices,
         room_session="created",
         process_connected=process_connected,
+        local_http=local_http,
     )
 
 

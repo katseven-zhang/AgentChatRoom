@@ -457,6 +457,7 @@ def test_every_config_file_schema_key_maps_into_settings(monkeypatch, tmp_path):
             "host": "127.0.0.1",
             "port": 9101,
             "mcp_http_enabled": False,
+            "mcp_local_port": 9102,
             "mcp_http_path": "/mcp-custom",
             "mcp_http_stateless": True,
             "mcp_http_json_response": False,

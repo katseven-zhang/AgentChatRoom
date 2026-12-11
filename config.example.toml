@@ -10,6 +10,9 @@ port = 8765
 # 127.0.0.1). Pass --url only to override that derivation.
 # AGENTCHATROOM_URL is not a configuration key.
 mcp_http_enabled = true
+# Set a separate port to enable token-free MCP on 127.0.0.1.
+# Route Cloudflare Tunnel to the main authenticated port.
+mcp_local_port = 0
 mcp_http_path = "/mcp"
 mcp_http_stateless = false
 # JSON responses avoid long-lived SSE cleanup races for short tool calls.

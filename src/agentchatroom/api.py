@@ -13,7 +13,7 @@ import secrets
 import threading
 import time
 import traceback
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping
@@ -23,6 +23,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import __version__
 from .config import Settings, build_service_base_url, load_settings, rewrite_config_text
@@ -1332,6 +1333,23 @@ def start_auto_backup_worker(
     return worker
 
 
+class LocalMcpListener:
+    def __init__(self, app: ASGIApp, local_app: ASGIApp, port: int) -> None:
+        self.app = app
+        self.local_app = local_app
+        self.address = ("127.0.0.1", port)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # Uvicorn supplies this from the accepted socket. Host and forwarded
+        # headers cannot select the loopback-only adapter on the public port.
+        target = (
+            self.local_app
+            if scope["type"] == "http" and scope.get("server") == self.address
+            else self.app
+        )
+        await target(scope, receive, send)
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -1350,6 +1368,11 @@ def create_app(
     except ImportError:  # pragma: no cover - sse_starlette ships with the MCP SDK
         pass
     resolved = settings or load_settings()
+    if resolved.mcp_local_port and (
+        resolved.mcp_local_port == resolved.port
+        or (resolved.mcp_http_enabled and not resolved.mcp_http_auth_required)
+    ):
+        raise ValueError("Local MCP requires a separate port and authentication on the main MCP listener")
     resolved_directory_picker = directory_picker or pick_directory
     resolved_local_mcp_configurator = (
         local_mcp_configurator or LocalMcpConfigurator()
@@ -1368,7 +1391,8 @@ def create_app(
     mcp_url = f"{base_url}{resolved.mcp_http_path}"
     http_presence_manager = LocalPresenceManager(
         service,
-        enabled=resolved.mcp_http_enabled and resolved.presence_keepalive_enabled,
+        enabled=bool(resolved.mcp_http_enabled or resolved.mcp_local_port)
+        and resolved.presence_keepalive_enabled,
         interval_seconds=resolved.presence_keepalive_interval_seconds,
     )
     mcp_server = create_mcp(
@@ -1386,15 +1410,33 @@ def create_app(
     mcp_http_app = (
         mcp_server.streamable_http_app() if resolved.mcp_http_enabled else None
     )
-    if mcp_http_app is not None:
+    local_server = None
+    local_mcp_app = None
+    if resolved.mcp_local_port:
+        local_server = create_mcp(
+            service,
+            presence=http_presence_manager,
+            host="127.0.0.1",
+            port=resolved.mcp_local_port,
+            streamable_http_path=resolved.mcp_http_path,
+            json_response=resolved.mcp_http_json_response,
+            local_http=True,
+        )
+        local_mcp_app = local_server.streamable_http_app()
+
+    session_managers = [
+        server.session_manager
+        for server, adapter in ((mcp_server, mcp_http_app), (local_server, local_mcp_app))
+        if adapter is not None
+    ]
+    if session_managers:
         # Stateful HTTP clients are expected to terminate their MCP Session.
         # Reap abandoned transports as a bounded fallback so their background
         # presence heartbeat cannot keep an old task owner online forever.
-        mcp_server.session_manager.session_idle_timeout = (
-            resolved.mcp_http_session_idle_timeout_seconds
-        )
+        for session_manager in session_managers:
+            session_manager.session_idle_timeout = resolved.mcp_http_session_idle_timeout_seconds
         http_presence_manager.transport_check = lambda key: http_transport_binding_alive(
-            mcp_server.session_manager, key
+            session_managers, key
         )
         # Task reclaim and lease takeover consult real transport state
         # (tombstones): presence heartbeats alone are display-only.
@@ -1416,28 +1458,32 @@ def create_app(
         # mode an unknown/reaped bookmark is adopted transparently (200, same
         # Room Session when the identity matches), while strict mode lets the
         # spec-compatible 404 plus mcp_session_expired contract through.
-        def _adoption_binding(old_session_id: str, software_key: str):
-            # The presence heartbeat normally retains tombstones while polling
-            # transport liveness; retain here as well so adoption also works
-            # when presence keepalive is disabled.
-            retain_transport_tombstone(old_session_id)
-            return lookup_transport_tombstone(old_session_id, software_key)
+        def recovery(adapter, manager, *, local: bool):
+            def adoption_binding(old_session_id: str, software_key: str):
+                if any(transport_session_active(item, old_session_id) for item in session_managers):
+                    return None
+                retain_transport_tombstone(old_session_id)
+                binding = lookup_transport_tombstone(old_session_id, software_key)
+                return binding if binding is not None and binding.local_http == local else None
 
-        mcp_http_app = with_expired_session_hints(
-            with_session_adoption(
-                mcp_http_app,
-                session_manager=mcp_server.session_manager,
-                enabled=resolved.mcp_http_session_adoption,
-                is_active=lambda transport_id: transport_session_active(
-                    mcp_server.session_manager, transport_id
-                ),
-                lookup_binding=_adoption_binding,
-                adopt_binding=adopt_transport_binding,
-                note_terminated=note_client_terminated_transport,
-                map_limit=resolved.mcp_http_tombstone_limit,
-                map_ttl_seconds=resolved.mcp_http_tombstone_ttl_seconds,
+            return with_expired_session_hints(
+                with_session_adoption(
+                    adapter,
+                    session_manager=manager,
+                    enabled=resolved.mcp_http_session_adoption,
+                    is_active=lambda transport_id: transport_session_active(manager, transport_id),
+                    lookup_binding=adoption_binding,
+                    adopt_binding=adopt_transport_binding,
+                    note_terminated=partial(note_client_terminated_transport, local_http=local),
+                    map_limit=resolved.mcp_http_tombstone_limit,
+                    map_ttl_seconds=resolved.mcp_http_tombstone_ttl_seconds,
+                )
             )
-        )
+
+        if mcp_http_app is not None:
+            mcp_http_app = recovery(mcp_http_app, mcp_server.session_manager, local=False)
+        if local_mcp_app is not None:
+            local_mcp_app = recovery(local_mcp_app, local_server.session_manager, local=True)
 
     auto_backup_stop = threading.Event()
     # Signalled by the management save so a shortened interval is re-evaluated
@@ -1462,11 +1508,10 @@ def create_app(
         try:
             with running_service(resolved):
                 http_presence_manager.start()
-                if mcp_http_app is None:
+                async with AsyncExitStack() as stack:
+                    for session_manager in session_managers:
+                        await stack.enter_async_context(session_manager.run())
                     yield
-                else:
-                    async with mcp_server.session_manager.run():
-                        yield
         finally:
             http_presence_manager.stop()
             event_hub.stop()
@@ -1807,6 +1852,11 @@ def create_app(
                 "streamable_http_mcp_path": resolved.mcp_http_path,
                 "streamable_http_mcp_json_response": resolved.mcp_http_json_response,
                 "streamable_http_mcp_auth_required": resolved.mcp_http_auth_required,
+                "local_http_mcp_url": (
+                    f"{build_service_base_url('127.0.0.1', resolved.mcp_local_port)}{resolved.mcp_http_path}"
+                    if resolved.mcp_local_port
+                    else None
+                ),
                 "sse": True,
                 "cli": True,
                 "room_bootstrap": True,
@@ -3185,5 +3235,7 @@ def create_app(
 
     if mcp_http_app is not None:
         app.mount("/", mcp_http_app, name="mcp")
+    if local_mcp_app is not None:
+        app.add_middleware(LocalMcpListener, local_app=local_mcp_app, port=resolved.mcp_local_port)
 
     return app

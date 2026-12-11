@@ -1575,7 +1575,7 @@ class AgentChatRoomService:
                 "Agent session or token is invalid",
                 status_code=401,
             )
-        if parse_time(row["token_expires_at"]) <= utc_now():
+        if row["token_expires_at"] and parse_time(row["token_expires_at"]) <= utc_now():
             raise DomainError(
                 "session_token_expired",
                 "Agent session token has expired; join the room again",
@@ -4730,6 +4730,7 @@ Attach a workspace to a host, creating the host row if it is new.
         credential_id: str | None = None,
         member_id: str | None = None,
         manage_member_reference: bool = False,
+        persistent_session: bool = False,
     ) -> dict[str, Any]:
         if not name.strip() or not client.strip():
             raise DomainError("invalid_agent", "Agent name and client are required")
@@ -4752,7 +4753,7 @@ Attach a workspace to a host, creating the host row if it is new.
         token = secrets.token_urlsafe(32)
         session_id = new_id("agent")
         now = iso_now()
-        token_expires_at = (
+        token_expires_at = "" if persistent_session else (
             utc_now() + timedelta(seconds=self.settings.session_token_ttl_seconds)
         ).isoformat().replace("+00:00", "Z")
         with self.database.connect(write=True) as connection:
@@ -5257,7 +5258,8 @@ Attach a workspace to a host, creating the host row if it is new.
             connection.execute(
                 """
                 UPDATE agent_sessions
-                SET status = ?, last_heartbeat = ?, token_expires_at = ?
+                SET status = ?, last_heartbeat = ?,
+                    token_expires_at = CASE WHEN token_expires_at = '' THEN '' ELSE ? END
                 WHERE id = ?
                 """,
                 ("online", now, token_expires_at, session_id),
@@ -6011,7 +6013,8 @@ Attach a workspace to a host, creating the host row if it is new.
                 connection.execute(
                     """
                     UPDATE agent_sessions
-                    SET status = ?, last_heartbeat = ?, token_expires_at = ?
+                    SET status = ?, last_heartbeat = ?,
+                        token_expires_at = CASE WHEN token_expires_at = '' THEN '' ELSE ? END
                     WHERE id = ?
                     """,
                     ("online", now, token_expires_at, session_id),

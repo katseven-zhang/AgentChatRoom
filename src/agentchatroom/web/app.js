@@ -2937,6 +2937,10 @@ elements["integration-transport-tabs"].addEventListener("click", (event) => {
 });
 
 elements["integration-open-token-button"].addEventListener("click", () => {
+  if (state.integrationTransport === "local_http") {
+    copyText(localHttpOnboardingPrompt()).then(() => showToast("已复制本机接入提示词")).catch(handleError);
+    return;
+  }
   const profile = state.integration?.profiles?.[state.integrationFormat];
   if (!profile) return;
   const mode = state.integrationOnboardingMode;
@@ -4568,6 +4572,7 @@ function renderIntegrationTabs() {
   const transports = state.integration?.transports || {};
   // 传输方式的可用性由服务端发布，冻结 EXE 也据此隐藏用不了的入口。
   const available = [
+    ["local_http", transports.local_http?.enabled === true],
     ["http", transports.streamable_http?.enabled !== false],
     ["local", true],
     ["remote", transports.remote_stdio_bridge?.enabled !== false],
@@ -4589,6 +4594,7 @@ function renderIntegrationTransportHint() {
   if (!hint) return;
   const profile = state.integration?.profiles?.[state.integrationFormat] || {};
   const text = {
+    local_http: "在 AgentChatRoom 所在电脑配置一次。每个工作区按 Project 名称接入。",
     http: "HTTP 直连是主路径：共用一个服务，不为每条连接拉起适配器进程。",
     local: profile.local_config
       ? "本机 stdio 由本进程拉起适配器；该客户端的配置文件可由服务端检测、备份后写入。"
@@ -4799,7 +4805,7 @@ async function openIntegrationDialog() {
   if (!state.snapshot) return;
   const project = state.snapshot.project;
   state.integration = await api(`/api/v1/projects/${project.id}/integrations/mcp`);
-  state.integrationTransport = "http";
+  state.integrationTransport = state.integration.transports?.local_http?.enabled ? "local_http" : "http";
   elements["integration-data-dir"].textContent = state.integration.runtime.data_dir;
   elements["integration-log-path"].textContent = state.integration.runtime.log_path;
   elements["integration-cli-code"].textContent = [
@@ -4827,12 +4833,14 @@ async function openIntegrationDialog() {
 }
 
 function integrationTransportKey() {
+  if (state.integrationTransport === "local_http") return "local_http";
   if (state.integrationTransport === "http") return "http";
   if (state.integrationTransport === "remote") return "remote";
   return "local";
 }
 
 function integrationTransportLabel() {
+  if (state.integrationTransport === "local_http") return "本机免 Token";
   if (state.integrationTransport === "http") return "HTTP 直连";
   if (state.integrationTransport === "remote") return "远程 Bridge";
   return "本机 stdio";
@@ -4843,18 +4851,49 @@ function renderOnboardingPrompt() {
   const profile = state.integration.profiles?.[state.integrationFormat];
   const mode = state.integrationOnboardingMode;
   const transport = integrationTransportKey();
+  if (transport === "local_http") {
+    elements["integration-onboarding-prompt"].textContent = localHttpOnboardingPrompt();
+    return;
+  }
   elements["integration-onboarding-prompt"].textContent = profile?.onboarding_modes?.[mode]?.[transport]
     || (mode === "first_setup" ? profile?.onboarding_prompts?.[transport] || (transport === "local" ? state.integration.onboarding_prompt : "") : "")
     || "当前场景的接入指令尚未生成，请更新服务后重新打开。不要套用首次配置指令。";
 }
 
+function localHttpOnboardingPrompt() {
+  const project = state.snapshot.project;
+  const transport = state.integration.transports.local_http;
+  const profile = state.integration.profiles[state.integrationFormat];
+  const bootstrap = `在工作区 ${project.root_path} 的新对话，通过 ${transport.server_name} 调用 room_bootstrap(project_name=${JSON.stringify(project.name)})，核对返回的 Project 名称、路径和 ready 状态。`;
+  const common = `本机 MCP 地址为 ${transport.url}，接入只需 Project 名称。`;
+  if (state.integrationOnboardingMode !== "first_setup") return `${common}\n${bootstrap}`;
+  return [
+    common,
+    "合并以下 MCP 配置。已有软件身份时，沿用原配置的三个软件身份 Header。通用模板用现有软件身份替换占位值。",
+    profile.local_http_config_text,
+    bootstrap,
+  ].join("\n\n");
+}
+
 function renderHttpTokenGuide() {
   const guide = elements["integration-http-token-guide"];
   if (!guide) return;
-  guide.hidden = state.integrationTransport !== "http";
+  guide.hidden = !["http", "local_http"].includes(state.integrationTransport);
   const mode = state.integrationOnboardingMode;
   const projectName = state.snapshot?.project?.name || "当前 Project";
   elements["integration-target-project"].textContent = projectName;
+  if (state.integrationTransport === "local_http") {
+    const first = mode === "first_setup";
+    elements["integration-http-action-title"].textContent = first ? "配置本机 MCP" : "按项目名接入";
+    elements["integration-http-action-description"].textContent = first
+      ? "在这台电脑配置一次，之后在各工作区选择各自的 Project。"
+      : "沿用已配置的本机 MCP，通过 Project 名称加入当前 Room。";
+    elements["integration-open-token-button"].textContent = "复制本机接入提示词";
+    elements["integration-http-action-steps"].innerHTML = first
+      ? "<li>把提示词交给同一台电脑上的 Agent，应用配置并重载 MCP。</li>"
+      : "<li>在当前 Project 的工作区打开新对话，把接入提示词发给 Agent。</li>";
+    return;
+  }
   if (mode === "reconnect") {
     elements["integration-http-action-title"].textContent = "生成恢复连接提示词";
     elements["integration-http-action-description"].textContent = "不签发新 Token，不新增 MCP；生成一份让 Agent 使用现有 HTTP 配置恢复当前 Project 连接的提示词。";
@@ -4888,7 +4927,9 @@ function renderIntegrationConfig() {
   if (!state.integration) return;
   const profile = state.integration.profiles?.[state.integrationFormat];
   const transport = integrationTransportKey();
-  const configText = transport === "http"
+  const configText = transport === "local_http"
+    ? profile?.local_http_config_text
+    : transport === "http"
     ? (profile?.streamable_http_config_text || state.integration.streamable_http_json_text)
     : transport === "remote"
       ? (profile?.remote_bridge_config_text || state.integration.remote_bridge_config_text)

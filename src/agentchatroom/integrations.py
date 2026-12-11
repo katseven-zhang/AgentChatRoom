@@ -200,6 +200,8 @@ def _build_streamable_http_toml(
     *,
     client: str,
     identity_env: Mapping[str, str] | None = None,
+    server_name: str = MCP_SERVER_NAME,
+    auth_required: bool = True,
 ) -> str:
     """Build a native HTTP MCP profile without embedding an Agent Token.
 
@@ -209,34 +211,17 @@ def _build_streamable_http_toml(
     """
     identity_headers = _streamable_http_identity_headers(identity_env or {})
     lines = [
-        f"[mcp_servers.{MCP_SERVER_NAME}]",
+        f"[mcp_servers.{server_name}]",
         "enabled = true",
         f"url = {json.dumps(url)}",
     ]
-    if client == "codex":
+    if client == "codex" and auth_required:
         lines.append(f"bearer_token_env_var = {json.dumps(AGENT_TOKEN_ENV_VAR)}")
-        lines.extend(
-            [
-                "",
-                f"[mcp_servers.{MCP_SERVER_NAME}.http_headers]",
-                *(
-                    f"{key} = {json.dumps(value)}"
-                    for key, value in identity_headers.items()
-                ),
-            ]
-        )
-    else:
-        lines.extend(
-            [
-                "",
-                f"[mcp_servers.{MCP_SERVER_NAME}.headers]",
-                f'Authorization = "Bearer ${{{AGENT_TOKEN_ENV_VAR}}}"',
-                *(
-                    f"{key} = {json.dumps(value)}"
-                    for key, value in identity_headers.items()
-                ),
-            ]
-        )
+    headers_table = "http_headers" if client == "codex" else "headers"
+    lines.extend(["", f"[mcp_servers.{server_name}.{headers_table}]"])
+    if client != "codex" and auth_required:
+        lines.append(f'Authorization = "Bearer ${{{AGENT_TOKEN_ENV_VAR}}}"')
+    lines.extend(f"{key} = {json.dumps(value)}" for key, value in identity_headers.items())
     return "\n".join(lines) + "\n"
 
 
@@ -499,6 +484,12 @@ def build_mcp_integration(
         settings.host, settings.port
     )
     remote_url = f"{base_url}{settings.mcp_http_path}"
+    local_http_url = (
+        f"{build_service_base_url('127.0.0.1', settings.mcp_local_port)}{settings.mcp_http_path}"
+        if settings.mcp_local_port
+        else None
+    )
+    local_http_name = f"{MCP_SERVER_NAME}-local"
     bridge_environment = {
         "AGENTCHATROOM_SERVER_URL": remote_url,
         "AGENTCHATROOM_AGENT_TOKEN": AGENT_TOKEN_PLACEHOLDER,
@@ -658,6 +649,25 @@ def build_mcp_integration(
             "streamable_http_config_text": http_config_text,
             "project_instructions_text": project_instructions_text,
         }
+        if local_http_url:
+            if profile["format"] == "json":
+                local_http_config = json.dumps(
+                    {"mcpServers": {local_http_name: {
+                        "url": local_http_url,
+                        "headers": _streamable_http_identity_headers(identity_env),
+                    }}},
+                    ensure_ascii=False,
+                    indent=2,
+                ) + "\n"
+            else:
+                local_http_config = _build_streamable_http_toml(
+                    local_http_url,
+                    client=profile_id,
+                    identity_env=identity_env,
+                    server_name=local_http_name,
+                    auth_required=False,
+                )
+            profiles[profile_id]["local_http_config_text"] = local_http_config
         if project:
             profiles[profile_id]["onboarding_prompts"] = {
                 "local": build_onboarding_prompt(
@@ -737,6 +747,11 @@ def build_mcp_integration(
         ),
         "project_instructions_text": project_instructions_text,
         "transports": {
+            "local_http": {
+                "enabled": local_http_url is not None,
+                "url": local_http_url,
+                "server_name": local_http_name,
+            },
             "local_stdio": {
                 "enabled": True,
                 "server": server,
