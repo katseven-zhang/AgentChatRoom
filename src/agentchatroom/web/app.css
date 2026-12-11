@@ -2912,7 +2912,8 @@ dialog::backdrop {
   max-width: 100%;
 }
 
-.http-token-guide[hidden] {
+.http-token-guide[hidden],
+.http-token-guide .integration-cta[hidden] {
   display: none;
 }
 

@@ -1,9 +1,7 @@
 const state = {
   config: null,
   integration: null,
-  integrationFormat: "generic",
   integrationOnboardingMode: "first_setup",
-  integrationTransport: "http",
   issuedPromptRequest: 0,
   pendingHttpSetup: null,
   issuedHttpSetup: null,
@@ -84,7 +82,8 @@ const elements = Object.fromEntries(
     "archive-dialog", "archive-form", "archive-project-name", "permanent-delete-input",
     "remove-project-hint", "remove-project-submit",
     "integration-dialog", "toast-region",
-    "integration-http-token-guide", "integration-open-token-button",
+    "agent-token-management",
+    "integration-copy-loopback", "integration-connection-method",
     "integration-http-action-title", "integration-http-action-description", "integration-http-action-steps",
     "integration-target-project",
     "member-list", "refresh-audit-button", "audit-event-filter",
@@ -2160,9 +2159,7 @@ function runtimeConfigCards(runtime) {
       : settings.database_backend || "-");
   const configSource = paths.config_path || settings.config_path
     || "未提供配置文件，使用内置默认值";
-  const mcpValue = settings.mcp_http_enabled
-    ? `已启用 · ${settings.mcp_http_path || "-"}`
-    : "未启用";
+  const localMcpUrl = state.config?.capabilities?.local_http_mcp_url;
   const cards = [
     ["服务地址", settings.host && settings.port ? `${settings.host}:${settings.port}` : "-", `部署形态 ${settings.deployment_profile || "-"}`],
     ["数据库", databaseValue, `类型 ${settings.database_backend || "-"}`],
@@ -2171,8 +2168,13 @@ function runtimeConfigCards(runtime) {
     ["日志文件", paths.log_path || "-"],
     ["进程", processInfo.pid ? `PID ${processInfo.pid}${processInfo.managed ? " · 受管" : ""}` : "前台运行（无 PID 文件）"],
     ["管理认证", yesNo(settings.management_auth_required), settings.management_token_env ? `令牌环境变量 ${settings.management_token_env}` : ""],
-    ["MCP HTTP", mcpValue, `认证 ${yesNo(settings.mcp_http_auth_required)}`],
   ];
+  if (localMcpUrl) {
+    cards.push(["本机 Streamable HTTP MCP", localMcpUrl, "按项目名接入"]);
+  }
+  if (settings.remote_mcp_enabled) {
+    cards.push(["远程 OAuth MCP", `端口 ${settings.remote_mcp_port}`, "通过 HTTPS Tunnel 接入"]);
+  }
   return cards
     .map(([label, value, hint]) => `
       <div class="config-card">
@@ -2997,42 +2999,10 @@ document.querySelectorAll(".dialog-close").forEach((button) => {
 
 document.getElementById("integration-onboarding-mode").addEventListener("change", (event) => {
   state.integrationOnboardingMode = event.target.value;
-  renderHttpTokenGuide();
+  renderLocalHttpGuide();
 });
 
-elements["integration-open-token-button"].addEventListener("click", async () => {
-  const profile = state.integration?.profiles?.[state.integrationFormat];
-  if (!profile) return;
-  const mode = state.integrationOnboardingMode;
-  const projectName = state.snapshot?.project?.name || "";
-  const projectPath = state.snapshot?.project?.root_path || "";
-  const setup = {projectId: state.projectId, projectName, projectPath, profile: {...profile},
-    profiles: state.integration.profiles, format: state.integrationFormat, mode};
-  if (mode === "reconnect") {
-    elements["integration-dialog"].close();
-    showIssuedHttpResult(setup);
-    return;
-  }
-  elements["integration-dialog"].close();
-  try {
-    if (!await openTokenDialog(setup)) return;
-  } catch (error) {
-    handleError(error);
-    return;
-  }
-  const isAddProject = mode === "add_project";
-  elements["token-agent-name"].value = concreteIdentityValue(profile.software_name);
-  elements["token-dialog-context"].textContent = isAddProject
-    ? (projectName ? `加入目标 Project：${projectName}（增量）` : "加入当前 Project（增量）")
-    : "首次接入";
-  elements["token-dialog-title"].textContent = isAddProject
-    ? (projectName ? `签发「${projectName}」Token 并生成增量提示词` : "签发本项目 Token 并生成增量提示词")
-    : "签发首次 HTTP 凭据";
-  elements["token-submit-button"].textContent = isAddProject ? "签发并生成增量提示词" : "签发并生成接入提示词";
-  syncTokenAgentNameVisibility();
-});
-
-document.getElementById("integration-copy-loopback").addEventListener("click", () => {
+elements["integration-copy-loopback"].addEventListener("click", () => {
   const transport = state.integration?.transports?.local_http;
   const project = state.snapshot?.project;
   if (!transport?.enabled || !project) return;
@@ -4646,48 +4616,32 @@ async function openIntegrationDialog() {
   const integration = await api(`/api/v1/projects/${project.id}/integrations/mcp`);
   if (!withinRequestScope(anchor)) return;
   state.integration = integration;
-  state.integrationTransport = "http";
-  state.integrationFormat = "generic";
-  renderHttpTokenGuide();
+  renderLocalHttpGuide();
   elements["integration-dialog"].showModal();
 }
 
-function renderHttpTokenGuide() {
-  const guide = elements["integration-http-token-guide"];
-  if (!guide) return;
-  document.getElementById("integration-copy-loopback").hidden =
-    !state.integration?.transports?.local_http?.enabled;
-  guide.hidden = state.integrationTransport !== "http";
-  const mode = state.integrationOnboardingMode;
-  const projectName = state.snapshot?.project?.name || "当前 Project";
-  elements["integration-target-project"].textContent = projectName;
-  if (mode === "reconnect") {
-    elements["integration-http-action-title"].textContent = "生成恢复连接提示词";
-    elements["integration-http-action-description"].textContent = "不签发新 Token，不新增 MCP；生成一份让 Agent 使用现有 HTTP 配置恢复当前 Project 连接的提示词。";
-    elements["integration-open-token-button"].textContent = "生成恢复提示词";
-    elements["integration-http-action-steps"].innerHTML = `
-      <li>确认客户端已经保存名为 <code>agentchatroom</code> 的 HTTP MCP。</li>
-      <li>复制恢复提示词交给 Agent，要求它重载连接并调用指定 Project 的 <code>room_bootstrap</code>。</li>
-      <li>提示词会要求核对 Project 名称与路径；不重新签发或替换已有 Token。</li>`;
-    return;
-  }
-  const addProject = mode === "add_project";
-  elements["integration-http-action-title"].textContent = addProject
-    ? "签发本项目 Token 并生成增量提示词"
-    : "签发并生成首次接入提示词";
-  elements["integration-http-action-description"].textContent = addProject
-    ? "签发本项目 Token，由 Agent 合并到客户端现有配置。"
-    : "签发本项目 Token，生成包含 Project↔Token 映射与连接参数的完整提示词。";
-  elements["integration-open-token-button"].textContent = addProject
-    ? "签发并生成增量提示词"
-    : "签发并生成接入提示词";
-  elements["integration-http-action-steps"].innerHTML = addProject ? `
-      <li>确认要关联的历史 Agent、有效期与权限。</li>
-      <li>复制完整增量提示词，交给已配置过的 Agent。</li>
-      <li>复制提示词交给 Agent，合并后重载 MCP 并核对目标项目。</li>` : `
-      <li>首次接入填写 Agent 名称；已有 Agent 可直接关联历史身份。</li>
-      <li>签发后复制完整提示词，交给 Agent 完成配置。</li>
-      <li>Agent 重载 MCP，调用 <code>room_bootstrap</code> 核对目标项目。</li>`;
+function renderLocalHttpGuide() {
+  const local = state.integration?.transports?.local_http;
+  const enabled = Boolean(local?.enabled);
+  const firstSetup = state.integrationOnboardingMode === "first_setup";
+  elements["integration-copy-loopback"].hidden = !enabled;
+  elements["integration-connection-method"].textContent = enabled
+    ? "本机 Streamable HTTP MCP · " + local.url
+    : "本机 HTTP MCP 尚未启用";
+  elements["integration-target-project"].textContent = state.snapshot?.project?.name || "当前 Project";
+  elements["integration-http-action-title"].textContent = firstSetup
+    ? "首次配置本机 MCP"
+    : "按项目名接入";
+  elements["integration-http-action-description"].textContent = !enabled
+    ? "设置本机 MCP 端口并重启服务后，即可复制接入提示词。"
+    : firstSetup
+      ? "每个 Agent 配置一次。以后在各个工作区用项目名接入。"
+      : "沿用已配置的本机 MCP，按项目名接入当前 Room。";
+  elements["integration-http-action-steps"].innerHTML = !enabled
+    ? ""
+    : firstSetup
+      ? "<li>把提示词发给本机 Agent，应用 MCP 配置。</li><li>在当前项目的工作区调用 <code>room_bootstrap</code>。</li>"
+      : "<li>在当前项目的工作区打开新对话，把接入提示词发给 Agent。</li>";
 }
 
 async function copyText(value) {
@@ -4754,6 +4708,7 @@ function applyPublicConfig() {
 
 async function loadAuthenticatedApp() {
   state.config = await api("/api/v1/config/public");
+  elements["agent-token-management"].hidden = !state.config.capabilities?.streamable_http_mcp;
   applyPublicConfig();
   await loadProjects();
   state.authenticated = true;

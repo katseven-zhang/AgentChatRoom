@@ -556,7 +556,7 @@ Web「接入 Agent」向导只提供 **HTTP 直连**。首次配置直接签发�
 
 将 `[server].mcp_local_port` 设为与管理端口及远程端口不同的可用端口，再重启服务。默认值 `0` 关闭本机入口，环境变量 `AGENTCHATROOM_MCP_LOCAL_PORT` 优先于配置文件。入口固定监听 `127.0.0.1`，使用与主入口相同的 MCP 路径。Cloudflare Tunnel 的目标使用 `[remote].port` 指定的 OAuth 入口。
 
-在 Project 页面打开「接入 Agent」，选择「本机免 Token」，复制首次接入提示词。每个客户端在同一台电脑配置一次本机 MCP，沿用稳定的软件身份。后续每个工作区只需要在新对话调用 `room_bootstrap(project_name="已登记的 Project 名称")`。同名 Project 必须先在管理端消除歧义。服务端将会话绑定到该 Project 并采用其现存的本机根目录，客户端 roots 不参与本机入口的选择。能访问回环端口的本机进程可以选择任意已登记且根目录可用的 Project。浏览器来源由 MCP 的回环监听 Origin 校验处理。
+在 Project 页面打开「接入 Agent」，选择接入场景并复制本机接入提示词。采用本机接入与远程 OAuth 的部署可将 \`[server].mcp_http_enabled\` 设为 \`false\`，使用专用的本机 HTTP 与远程 OAuth 端口。每个客户端在同一台电脑配置一次本机 MCP，沿用稳定的软件身份。后续每个工作区只需要在新对话调用 `room_bootstrap(project_name="已登记的 Project 名称")`。同名 Project 必须先在管理端消除歧义。服务端将会话绑定到该 Project 并采用其现存的本机根目录，客户端 roots 不参与本机入口的选择。能访问回环端口的本机进程可以选择任意已登记且根目录可用的 Project。浏览器来源由 MCP 的回环监听 Origin 校验处理。
 
 本机 HTTP Room Session 使用仅在服务端内存保存的内部凭据，无固定凭据到期时间。传输回收、在线状态和文件租约仍按既有规则计算。客户端重试时若携带同一进程仍能识别的传输标识，可恢复原 Room Session。服务重启或客户端建立全新传输后，按项目名重新 bootstrap，原任务通过既有 reclaim 流程恢复。
 

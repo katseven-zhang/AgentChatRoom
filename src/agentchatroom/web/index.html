@@ -187,7 +187,7 @@
               <div id="member-list" class="management-list management-grid"></div>
             </section>
 
-            <section class="data-section unframed management-section">
+            <section id="agent-token-management" class="data-section unframed management-section" hidden>
               <div class="section-heading">
                 <div>
                   <h3>Agent Token</h3>
@@ -632,26 +632,21 @@
           </div>
           <div>
             <p class="integration-choice-label">连接方式</p>
-            <p>本机 HTTP 直连 · 通用 MCP</p>
+            <p id="integration-connection-method">HTTP 直连 · 通用 MCP</p>
             <p class="secondary-text">远程 Agent 请在系统设置的「远程接入」使用 OAuth 授权。</p>
           </div>
         </section>
 
-        <section id="integration-http-token-guide" class="integration-section http-token-guide">
+        <section id="integration-local-http-guide" class="integration-section http-token-guide">
           <div class="integration-heading">
             <div>
-                <h3 id="integration-http-action-title">签发并生成首次接入提示词</h3>
-                <p id="integration-http-action-description" class="secondary-text">签发当前 Project 的 Token，生成一份可直接交给 Agent 的完整提示词。</p>
-                <p class="form-hint">目标 Project：<strong id="integration-target-project"></strong></p>
+              <h3 id="integration-http-action-title">首次配置本机 MCP</h3>
+              <p id="integration-http-action-description" class="secondary-text"></p>
+              <p class="form-hint">目标 Project：<strong id="integration-target-project"></strong></p>
             </div>
-              <button type="button" class="primary-button integration-cta" id="integration-copy-loopback" hidden>复制本机接入提示词</button>
-              <button type="button" class="primary-button integration-cta" id="integration-open-token-button">签发并生成接入提示词</button>
+            <button type="button" class="primary-button integration-cta" id="integration-copy-loopback" hidden>复制本机接入提示词</button>
           </div>
-          <ol class="http-token-steps" id="integration-http-action-steps">
-              <li>点「签发并生成接入提示词」，核对成员、权限与有效期后签发。</li>
-              <li>复制生成的整段提示词（Project 名称、完整 MCP 配置与接入指令都在其中）。</li>
-              <li>交给 Agent：写入客户端 MCP 设置，重载后按提示词调用 <code>room_bootstrap</code>。</li>
-          </ol>
+          <ol class="http-token-steps" id="integration-http-action-steps"></ol>
         </section>
 
         <div class="dialog-actions">

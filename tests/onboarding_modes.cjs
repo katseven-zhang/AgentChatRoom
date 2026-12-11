@@ -22,6 +22,31 @@ const context = {
 };
 vm.createContext(context);
 vm.runInContext(source.slice(start, end), context);
+const guideStart = source.indexOf('function renderLocalHttpGuide()');
+const guideEnd = source.indexOf('\n}', guideStart) + 2;
+assert.ok(guideStart >= 0 && guideEnd > guideStart);
+const guideIds = ['integration-copy-loopback', 'integration-connection-method',
+  'integration-target-project', 'integration-http-action-title',
+  'integration-http-action-description', 'integration-http-action-steps'];
+const guideElements = Object.fromEntries(guideIds.map(id => [id, {}]));
+const guideState = {
+  snapshot: {project: {name: 'Target'}},
+  integration: {transports: {local_http: {enabled: true, url: 'http://127.0.0.1:9010/mcp'}}},
+};
+const guide = vm.createContext({state: guideState, elements: guideElements});
+vm.runInContext(source.slice(guideStart, guideEnd), guide);
+for (const [mode, title] of [['first_setup', '首次配置本机 MCP'], ['add_project', '按项目名接入']]) {
+  guideState.integrationOnboardingMode = mode;
+  guide.renderLocalHttpGuide();
+  assert.equal(guideElements['integration-copy-loopback'].hidden, false);
+  assert.equal(guideElements['integration-http-action-title'].textContent, title);
+  assert.doesNotMatch(JSON.stringify(guideElements), /签发|Token|stdio/);
+}
+guideState.integration.transports.local_http.enabled = false;
+guide.renderLocalHttpGuide();
+assert.equal(guideElements['integration-copy-loopback'].hidden, true);
+assert.doesNotMatch(JSON.stringify(guideElements), /签发|Token|stdio/);
+
 (async () => {
   await context.renderIssuedHttpConfig();
   assert.deepEqual(calls.pop(), {profile: 'generic', mode: 'first_setup'});

@@ -99,10 +99,10 @@ def test_web_add_project_issues_without_pasting_raw_config():
 
     # 增量结果弹窗与场景引导按真实用户视角描述下一步。
     assert "增量接入提示词（交给已配置的 Agent）" in javascript
-    assert "签发并生成增量提示词" in javascript
-    assert "由 Agent 合并到客户端现有配置" in javascript
+    assert "按项目名接入" in javascript
+    assert "沿用已配置的本机 MCP" in javascript
     # 两种场景保持可区分：首次配置生成完整配置；恢复连接不再出现在向导中。
-    assert "签发并生成接入提示词" in javascript
+    assert "首次配置本机 MCP" in javascript
 
 
 def test_web_first_setup_requires_a_real_agent_display_name():
@@ -167,8 +167,7 @@ assert.equal(nameGroup.hidden, true, 'incremental join keeps the client identity
 
 
 def test_web_integration_wizard_is_minimal_with_primary_cta():
-    """#140：接入向导只保留两个场景与单一连接方式说明，签发按钮是醒目
-    主行动按钮，快速接入指引精简为 3 步，高级手动配置默认收起。"""
+    """本机接入向导提供两个场景和一个复制操作。"""
     markup = (WEB_DIR / "index.html").read_text(encoding="utf-8")
     javascript = (WEB_DIR / "app.js").read_text(encoding="utf-8")
 
@@ -179,12 +178,12 @@ def test_web_integration_wizard_is_minimal_with_primary_cta():
     # 无切换意义的客户端选择行整体移除。
     assert "Agent 客户端" not in markup
     # 主行动按钮升级 + 醒目大号样式。
-    assert 'class="primary-button integration-cta" id="integration-open-token-button"' in markup
+    assert 'class="primary-button integration-cta" id="integration-copy-loopback"' in markup
     assert ".integration-cta" in (WEB_DIR / "app.css").read_text(encoding="utf-8")
-    # 快速接入指引保持精简 3 步。
-    steps_start = markup.index('id="integration-http-action-steps"')
-    steps_end = markup.index("</ol>", steps_start)
-    assert markup[steps_start:steps_end].count("<li>") == 3
+    dialog = markup.split('<dialog id="integration-dialog"', 1)[1].split("</dialog>", 1)[0]
+    assert "签发" not in dialog
+    assert "Token" not in dialog
+    assert "stdio" not in dialog
     # 高级排障手动配置在 #141 起整体移除，签发表单保持最小输入。
     assert '<details id="token-existing-config-advanced"' not in markup
     assert "token-existing-config" not in javascript
@@ -314,9 +313,9 @@ def test_frontend_uses_one_generic_http_onboarding_flow():
     assert 'id="integration-client-profile"' not in markup
     assert 'id="token-config-format"' not in markup
     assert 'id="integration-local-assistant"' not in markup
-    assert 'state.integrationFormat = "generic"' in javascript
+    assert "state.integration.profiles.generic.local_http_config_text" in javascript
     assert 'const profileId = "generic"' in javascript
-    assert "本机 HTTP 直连" in markup
+    assert "本机 Streamable HTTP MCP" in javascript
     assert "OAuth" in markup
 
 
@@ -417,13 +416,13 @@ def test_web_bootstrap_and_phase_one_local_agent_hooks_are_complete():
     assert 'id="login-username"' not in markup
     assert 'autocomplete="current-password"' in markup
     assert "async function openIntegrationDialog()" in javascript
-    assert "本机 HTTP 直连" in markup
+    assert "本机 Streamable HTTP MCP" in javascript
     assert 'data-integration-transport="local"' not in markup
     assert 'data-integration-transport="remote"' not in markup
     assert "integrations/mcp/issued-prompt" in javascript
     assert "loadIssuedServerPrompt" in javascript
     assert 'id="token-config-value"' in markup
-    assert "签发并生成接入提示词" in markup
+    assert "复制本机接入提示词" in markup
     assert '<section class="integration-section onboarding-section" hidden>' not in markup
     # #358: the per-Project mapping is built by the generator, which is also
     # where the credentials are encoded; the browser sends them as data.
@@ -807,8 +806,8 @@ def test_web_supports_human_reading_and_guided_interactions():
     assert '<option value="reconnect">' not in markup
     assert "state.integration.profiles" in javascript
     assert 'id="integration-onboarding-prompt"' not in markup
-    assert "复制生成的整段提示词" in markup
-    assert "Project↔Token" in javascript
+    assert "复制本机接入提示词" in markup
+    assert "room_bootstrap(project_name=" in javascript
     assert "受权限限制时返回可直接粘贴的配置文本" not in markup
     assert 'id="token-config-copy"' in markup
     assert "这段提示词包含当前项目" not in markup
@@ -947,8 +946,8 @@ def test_web_onboarding_delegates_configuration_to_agent():
     assert '<h2 id="integration-dialog-title">接入 Agent</h2>' in markup
     assert 'id="integration-transport-tabs"' not in markup
     assert '连接方式' in markup
-    assert 'id="integration-http-token-guide"' in markup
-    assert 'id="integration-open-token-button"' in markup
+    assert 'id="integration-local-http-guide"' in markup
+    assert 'id="integration-open-token-button"' not in markup
     assert 'id="integration-local-refresh"' not in markup
     assert 'id="integration-local-apply"' not in markup
     assert 'id="token-config-retry"' in markup
@@ -960,9 +959,8 @@ def test_web_onboarding_delegates_configuration_to_agent():
     assert '.local-mcp-fact[data-state="ready"]' in stylesheet
     assert "grid-template-columns: repeat(2, minmax(0, 1fr));" in stylesheet
     assert ".integration-transport-tabs" in stylesheet
-    # #140：签发按钮升级为醒目主行动按钮，向导步骤保持精简 3 步。
     assert ".integration-cta" in stylesheet
-    assert "class=\"primary-button integration-cta\" id=\"integration-open-token-button\"" in markup
+    assert "class=\"primary-button integration-cta\" id=\"integration-copy-loopback\"" in markup
     assert ".http-token-guide" in stylesheet
     assert ".http-token-steps" in stylesheet
 
@@ -2558,16 +2556,15 @@ def test_web_local_mcp_assistant_offers_generic_only():
     javascript = (WEB_DIR / "app.js").read_text(encoding="utf-8")
     markup = (WEB_DIR / "index.html").read_text(encoding="utf-8")
 
-    assert 'integrationFormat: "generic"' in javascript
     # #140 起单一 generic profile 不再渲染切换行，仅作为默认格式使用。
-    assert 'state.integrationFormat = "generic"' in javascript
+    assert "state.integration.profiles.generic.local_http_config_text" in javascript
     assert 'filter((id) => id === "generic")' not in javascript
     # named-client defaults are gone from the UI layer
     assert 'integrationFormat: "workbuddy"' not in javascript
     assert "选择客户端并完成本机 MCP 配置" not in markup
-    assert "使用 HTTP 直连（url + Project 凭据包）" in markup
+    assert "本机 Streamable HTTP MCP" in javascript
     # generic profile keeps the full onboarding flow wired
-    assert "renderHttpTokenGuide()" in javascript
+    assert "renderLocalHttpGuide()" in javascript
     assert 'id="token-config-value"' in markup
 
 
@@ -3255,14 +3252,13 @@ def test_web_local_mcp_assistant_offers_generic_only():
     javascript = (WEB_DIR / "app.js").read_text(encoding="utf-8")
     markup = (WEB_DIR / "index.html").read_text(encoding="utf-8")
 
-    assert 'integrationFormat: "generic"' in javascript
     # #140 起单一 generic profile 不再渲染切换行，仅作为默认格式使用。
-    assert 'state.integrationFormat = "generic"' in javascript
+    assert "state.integration.profiles.generic.local_http_config_text" in javascript
     assert 'filter((id) => id === "generic")' not in javascript
     # named-client defaults are gone from the UI layer
     assert 'integrationFormat: "workbuddy"' not in javascript
     assert "选择客户端并完成本机 MCP 配置" not in markup
-    assert "使用 HTTP 直连（url + Project 凭据包）" in markup
+    assert "本机 Streamable HTTP MCP" in javascript
     # generic profile keeps the full onboarding flow wired
-    assert "renderHttpTokenGuide()" in javascript
+    assert "renderLocalHttpGuide()" in javascript
     assert 'id="token-config-value"' in markup
