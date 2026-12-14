@@ -15,8 +15,8 @@ This adapter removes that failure mode without weakening the identity model:
 * For an unknown/reaped bookmark the adapter performs the MCP initialisation
   handshake server-side (``initialize`` + ``notifications/initialized``), then
   replays the original request against that fresh transport and answers the
-  client with 200, publishing the new session id in the response header so a
-  compliant client re-books the session transparently.
+  client with 200. The loopback listener keeps the original client-visible
+  session id throughout recovery, including subsequent requests and DELETE.
 * The Room Session binding retained in the tombstone table is reattached only
   when the request identity matches the retained binding; a request that
   replays somebody else's bookmark therefore resumes nothing and can only act
@@ -198,6 +198,7 @@ class TolerantSessionAdoptionMiddleware:
         *,
         session_manager: Any,
         enabled: bool = True,
+        preserve_client_id: bool = False,
         is_active: Callable[[str], bool] | None = None,
         lookup_binding: Callable[[str, str], Any] | None = None,
         adopt_binding: Callable[[str, Any], None] | None = None,
@@ -211,6 +212,7 @@ class TolerantSessionAdoptionMiddleware:
         self.app = app
         self.session_manager = session_manager
         self.enabled = enabled
+        self._preserve_client_id = preserve_client_id
         self._is_active = is_active
         self._lookup_binding = lookup_binding
         self._adopt_binding = adopt_binding
@@ -247,7 +249,22 @@ class TolerantSessionAdoptionMiddleware:
             await self.app(scope, receive, send)
             return
         method = str(scope.get("method") or "GET").upper()
+        session_id = _scope_header(scope, MCP_SESSION_ID_HEADER)
         if method == "DELETE":
+            if self._preserve_client_id and session_id:
+                key = (session_id, _request_identity(scope))
+                surrogate = self._active_surrogate(key)
+                if surrogate:
+                    await self._forward(
+                        scope, send, b"", session_id=surrogate,
+                        adopted_from=session_id, upstream_receive=receive,
+                    )
+                    if not self._transport_active(surrogate):
+                        self._adopted.pop(key, None)
+                        if self._note_terminated is not None:
+                            self._note_terminated(surrogate)
+                            self._note_terminated(session_id)
+                    return
             # An explicit session teardown for an unknown id stays a no-op 404.
             # Either way the client stated it will not replay this id, so the
             # transport must not be retained as an adoption tombstone: the
@@ -259,7 +276,6 @@ class TolerantSessionAdoptionMiddleware:
                 self._note_terminated(_scope_header(scope, MCP_SESSION_ID_HEADER))
             await self.app(scope, receive, send)
             return
-        session_id = _scope_header(scope, MCP_SESSION_ID_HEADER)
         if not session_id or self._transport_active(session_id):
             await self.app(scope, receive, send)
             return
@@ -292,6 +308,7 @@ class TolerantSessionAdoptionMiddleware:
                 # and sharing that transport is the whole point.
                 surrogate = self._active_surrogate(adoption_key)
                 if surrogate is None:
+                    previous = self._adopted.get(adoption_key)
                     surrogate = await self._open_surrogate(scope)
                     if surrogate is None:
                         # The server-side handshake is impossible (invalid
@@ -307,16 +324,18 @@ class TolerantSessionAdoptionMiddleware:
                             body_consumed=body_consumed,
                         )
                         return
+                    if self._preserve_client_id:
+                        self._restore_room_binding(previous[0] if previous else session_id, surrogate, scope)
                     self._remember(adoption_key, surrogate)
                     logger.info(
                         "Adopted reaped MCP session %s as %s",
                         session_id[:16],
                         surrogate[:16],
                     )
-        # Run on every request, not only on the first adoption: the retained
-        # binding is re-attached to the surrogate under the same identity check,
-        # so a reuse cannot outlive the comparison that authorised it.
-        self._restore_room_binding(session_id, surrogate, scope)
+        # An active local alias owns its current binding. Reapplying the old
+        # bookmark on every call would undo a successful bootstrap or leave.
+        if not self._preserve_client_id:
+            self._restore_room_binding(session_id, surrogate, scope)
         await self._forward(
             scope,
             send,
@@ -338,11 +357,17 @@ class TolerantSessionAdoptionMiddleware:
 
     def _prune_adopted(self) -> None:
         now = time.monotonic()
-        for key, (_, recorded) in list(self._adopted.items()):
+        inactive = {}
+        for key, (surrogate, recorded) in list(self._adopted.items()):
+            if self._preserve_client_id and self._transport_active(surrogate):
+                continue
             if now - recorded > self._map_ttl_seconds:
                 self._adopted.pop(key, None)
-        while len(self._adopted) > self._map_limit:
-            oldest = min(self._adopted.items(), key=lambda item: item[1][1])[0]
+            else:
+                inactive[key] = recorded
+        while len(inactive) > self._map_limit:
+            oldest = min(inactive, key=inactive.get)
+            del inactive[oldest]
             self._adopted.pop(oldest, None)
         # A guard lock is only worth keeping while it still names a live mapping
         # or an adoption in flight; otherwise the lock table would outgrow the
@@ -371,7 +396,8 @@ class TolerantSessionAdoptionMiddleware:
             return None
         surrogate, _ = entry
         if not self._transport_active(surrogate):
-            self._adopted.pop(adoption_key, None)
+            if not self._preserve_client_id:
+                self._adopted.pop(adoption_key, None)
             return None
         return surrogate
 
@@ -603,12 +629,13 @@ class TolerantSessionAdoptionMiddleware:
                 message.get("type") == "http.response.start"
                 and session_id is not None
             ):
+                public_id = adopted_from if self._preserve_client_id and adopted_from else session_id
                 message = {
                     **message,
                     "headers": _replace_header(
                         message.get("headers"),
                         MCP_SESSION_ID_HEADER,
-                        session_id.encode("latin-1"),
+                        public_id.encode("latin-1"),
                     ),
                 }
             await send(message)
@@ -653,6 +680,7 @@ def with_session_adoption(
     *,
     session_manager: Any,
     enabled: bool = True,
+    preserve_client_id: bool = False,
     is_active: Callable[[str], bool] | None = None,
     lookup_binding: Callable[[str, str], Any] | None = None,
     adopt_binding: Callable[[str, Any], None] | None = None,
@@ -667,6 +695,7 @@ def with_session_adoption(
         app,
         session_manager=session_manager,
         enabled=enabled,
+        preserve_client_id=preserve_client_id,
         is_active=is_active,
         lookup_binding=lookup_binding,
         adopt_binding=adopt_binding,

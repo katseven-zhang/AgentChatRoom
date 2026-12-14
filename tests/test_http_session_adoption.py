@@ -173,6 +173,55 @@ class _HttpSession:
 
 
 @pytest.mark.asyncio
+async def test_local_idle_and_recovery_keep_client_and_room_ids(settings, project_dir):
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        port = listener.getsockname()[1]
+        app = create_app(_tuned(
+            settings, mcp_local_port=port, mcp_http_enabled=False,
+            mcp_http_session_idle_timeout_seconds=0.1,
+        ))
+        project = app.state.service.create_project(root_path=str(project_dir), name="Local recovery")
+        manager = app.state.local_mcp_server.session_manager
+        server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
+        task = asyncio.create_task(server.serve(sockets=[listener]))
+        headers = _http_headers("", key="local-recovery", name="Local recovery")
+        del headers["Authorization"]
+        session = _HttpSession(f"http://127.0.0.1:{port}/mcp", headers)
+        try:
+            async with asyncio.timeout(10):
+                while not server.started:
+                    await asyncio.sleep(0.02)
+            async with httpx.AsyncClient(headers=headers) as client:
+                original = await session.open(client)
+                args = {"project_name": project["name"]}
+                boot = _tool_payload(await session.call(client, "room_bootstrap", args))
+                room_id = boot["result"]["session"]["id"]
+                await asyncio.sleep(0.25)
+                assert manager.session_idle_timeout is None
+                assert mcp_server.transport_session_active(manager, original)
+                current = original
+                for _ in range(2):
+                    await manager._server_instances[current].terminate()
+                    for name, params in (("room_sync", {}), ("room_bootstrap", args)):
+                        response = await session.call(client, name, params)
+                        assert response.headers["mcp-session-id"] == original
+                        payload = _tool_payload(response)
+                        assert payload["ok"], payload.get("error")
+                    assert payload["result"]["session"]["id"] == room_id
+                    assert payload["result"]["connection"]["room_session"] == "restored"
+                    current, = [
+                        key for key in manager._server_instances
+                        if mcp_server.transport_session_active(manager, key)
+                    ]
+                    assert current != original
+                closed = await client.delete(session.url, headers={"mcp-session-id": original})
+                assert closed.is_success
+                assert not mcp_server.transport_session_active(manager, current)
+        finally:
+            await _stop_server(server, task)
+
+
+@pytest.mark.asyncio
 async def test_adopted_reaped_session_replays_writes_and_resumes_room_session(
     settings, project_dir
 ):

@@ -641,10 +641,14 @@ def configure_transport_tombstones(
         _prune_pending_restores_locked()
 
 
+_local_session_manager_ref: weakref.ReferenceType | None = None
+
+
 def configure_session_bindings(
     *,
     limit: int | None = None,
     ttl_seconds: float | None = None,
+    local_manager: Any = None,
 ) -> None:
     """Bound the live MCP binding table (count and age).
 
@@ -653,8 +657,9 @@ def configure_session_bindings(
     binding is only ever a leak. The defaults match so an operator who never
     calls this still gets both bounded.
     """
-    global _binding_limit, _binding_ttl_seconds
+    global _binding_limit, _binding_ttl_seconds, _local_session_manager_ref
     with _session_bindings_lock:
+        _local_session_manager_ref = weakref.ref(local_manager) if local_manager is not None else None
         if limit is not None and limit > 0:
             _binding_limit = int(limit)
         if ttl_seconds is not None and ttl_seconds > 0:
@@ -928,11 +933,24 @@ def _prune_session_bindings_locked() -> None:
     binding per HTTP request for the whole process lifetime.
     """
     now = time.monotonic()
+    # Local transports have no idle deadline. Keep their Room bindings for
+    # exactly as long as the SDK holds the corresponding live connection.
+    eligible = {}
+    local_manager = _local_session_manager_ref() if _local_session_manager_ref else None
     for key, written in list(_session_binding_written.items()):
+        if (
+            local_manager is not None
+            and key.startswith(HTTP_TRANSPORT_KEY_PREFIX)
+            and transport_session_active(local_manager, key[len(HTTP_TRANSPORT_KEY_PREFIX):])
+        ):
+            continue
         if now - written > _binding_ttl_seconds:
             _drop_session_binding_locked(key)
-    while len(_session_binding_written) > _binding_limit:
-        oldest = min(_session_binding_written.items(), key=lambda item: item[1])[0]
+        else:
+            eligible[key] = written
+    while len(eligible) > _binding_limit:
+        oldest = min(eligible, key=eligible.get)
+        del eligible[oldest]
         _drop_session_binding_locked(oldest)
 
 

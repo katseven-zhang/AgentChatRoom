@@ -1470,11 +1470,10 @@ def create_app(
         if adapter is not None
     ]
     if session_managers:
-        # Stateful HTTP clients are expected to terminate their MCP Session.
-        # Reap abandoned transports as a bounded fallback so their background
-        # presence heartbeat cannot keep an old task owner online forever.
-        for session_manager in session_managers:
-            session_manager.session_idle_timeout = resolved.mcp_http_session_idle_timeout_seconds
+        if mcp_http_app is not None:
+            mcp_server.session_manager.session_idle_timeout = resolved.mcp_http_session_idle_timeout_seconds
+        if local_server is not None:
+            local_server.session_manager.session_idle_timeout = None
         http_presence_manager.transport_check = lambda key: http_transport_binding_alive(
             session_managers, key
         )
@@ -1493,6 +1492,7 @@ def create_app(
         configure_session_bindings(
             limit=resolved.mcp_http_tombstone_limit,
             ttl_seconds=resolved.mcp_http_tombstone_ttl_seconds,
+            local_manager=local_server.session_manager if local_server else None,
         )
         # Tolerant adoption sits inside the #116 expiry contract: in the default
         # mode an unknown/reaped bookmark is adopted transparently (200, same
@@ -1511,6 +1511,7 @@ def create_app(
                     adapter,
                     session_manager=manager,
                     enabled=resolved.mcp_http_session_adoption,
+                    preserve_client_id=local,
                     is_active=lambda transport_id: transport_session_active(manager, transport_id),
                     lookup_binding=adoption_binding,
                     adopt_binding=adopt_transport_binding,
@@ -1577,6 +1578,7 @@ def create_app(
     app.state.remote_provider = remote_provider
     app.state.remote_runtime = remote_runtime
     app.state.mcp_server = mcp_server
+    app.state.local_mcp_server = local_server
     app.state.http_presence_manager = http_presence_manager
     app.state.directory_picker = resolved_directory_picker
     # Per-application backup overrides: the management writer and this app's own
