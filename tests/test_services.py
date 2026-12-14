@@ -205,9 +205,15 @@ def test_revoked_member_is_kept_in_history_but_removed_from_current_roster(
     assert revoked_member["status"] == "revoked"
     assert revoked_member["session_count"] == 1
     targets = service.list_task_intake_targets(project["id"])
+    # Both members remain joined. Sort by name, independent of transport state.
+    assert all(item["membership_status"] == "joined" for item in targets)
     assert [item["member_id"] for item in targets] == [
-        online["agent"]["member_id"],
         offline["agent"]["member_id"],
+        online["agent"]["member_id"],
+    ]
+    service.leave_session(project["id"], online["agent"]["id"], online["token"])
+    assert [item["member_id"] for item in service.list_task_intake_targets(project["id"])] == [
+        item["member_id"] for item in targets
     ]
 
 

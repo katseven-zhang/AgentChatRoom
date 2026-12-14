@@ -110,8 +110,11 @@ def test_web_uses_generic_http_while_legacy_transports_remain_api_compatible():
     assert 'id="integration-client-profile"' not in markup
     assert 'id="token-config-format"' not in markup
     assert 'id="integration-transport-tabs"' not in markup
-    assert 'id="integration-http-token-guide"' in markup
-    assert 'state.integrationFormat = "generic"' in javascript
+    assert 'id="integration-http-token-guide"' not in markup
+    assert 'id="integration-local-http-guide"' in markup
+    assert 'id="integration-copy-loopback"' in markup
+    assert "state.integration?.transports?.local_http" in javascript
+    assert 'elements["integration-copy-loopback"].hidden = !enabled' in javascript
     assert "OAuth" in markup
 
 

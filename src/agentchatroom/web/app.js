@@ -458,7 +458,7 @@ function eventLabel(type) {
   const labels = {
     "project.created": "项目已创建", "project.updated": "更新了项目设置",
     "project.archived": "归档了项目", "project.restored": "恢复了项目",
-    "agent.joined": "加入了 Room", "agent.left": "离开了 Room",
+    "agent.joined": "开启了会话", "agent.left": "结束了会话",
     "agent.identity_registered": "登记了 Agent 身份",
     "agent.credential_linked": "关联了 Agent 凭据",
     "agent.session_replaced": "替换了 Agent Session",

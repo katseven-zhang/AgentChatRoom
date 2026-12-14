@@ -38,10 +38,10 @@ class RecordingManager:
         self.registrations = []
 
     def ensure_registered(
-        self, project_id, session_id, token, *, agent_key="", transport_key=""
+        self, project_id, session_id, token, *, agent_key="", transport_key="", lease_only=False
     ):
         self.registrations.append(
-            {"session_id": session_id, "agent_key": agent_key}
+            {"session_id": session_id, "agent_key": agent_key, "lease_only": lease_only}
         )
         return True
 
@@ -174,6 +174,7 @@ def test_hot_mcp_calls_hand_presence_the_bound_identity(service, project, monkey
     assert [item["agent_key"] for item in manager.registrations] == [
         joined["agent"]["agent_key"]
     ] * 3
+    assert not any(item["lease_only"] for item in manager.registrations)
 
 
 def test_presence_falls_back_when_the_binding_is_another_session(
@@ -197,7 +198,9 @@ def test_presence_falls_back_when_the_binding_is_another_session(
         project["id"], joined["agent"]["id"], joined["token"]
     )["ok"] is True
 
-    assert manager.registrations == [{"session_id": joined["agent"]["id"], "agent_key": ""}]
+    assert manager.registrations == [
+        {"session_id": joined["agent"]["id"], "agent_key": "", "lease_only": False}
+    ]
 
 
 def test_explicit_leave_unregisters_the_manager_bound_to_the_transport(

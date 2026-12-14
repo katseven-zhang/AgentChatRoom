@@ -457,6 +457,7 @@ def test_web_bootstrap_and_phase_one_local_agent_hooks_are_complete():
     assert "assigned_to_member_id: targetValue" in javascript
     assert "target.active_session_ids" not in javascript
     assert "connection_status" not in javascript
+    assert '"agent.left": "结束了会话"' in javascript
 
 
 def test_web_styles_cover_versioned_task_and_assignment_states():
