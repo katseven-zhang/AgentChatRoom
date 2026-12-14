@@ -6,8 +6,8 @@
     <meta name="color-scheme" content="light">
     <title>AgentChatRoom</title>
     <link rel="icon" href="/assets/favicon.svg?v=1.0.0-central1" type="image/svg+xml">
-    <link rel="stylesheet" href="/assets/app.css?v=1.0.0-central55">
-    <script src="/assets/app.js?v=1.0.0-central56" defer></script>
+    <link rel="stylesheet" href="/assets/app.css?v=1.0.0-central56">
+    <script src="/assets/app.js?v=1.0.0-central57" defer></script>
   </head>
   <body>
     <div class="app-shell" id="app-shell">
@@ -96,7 +96,7 @@
             <h3>三步开始多 Agent 协作</h3>
             <ol class="onboarding-steps">
               <li><strong>1. 添加项目</strong><span>把本地工作目录注册为协作 Room（右上角「+ 添加项目」）</span></li>
-              <li><strong>2. 接入 Agent</strong><span>使用 HTTP 直连（url + Project 凭据包），客户端只保留一个 agentchatroom MCP</span></li>
+              <li><strong>2. 接入 Agent</strong><span>本机 HTTP 直连无需项目凭据。启动 Agent 并加入 Room 后，成员列表会显示“已加入”。</span></li>
               <li><strong>3. 提交第一件工作</strong><span>「新建任务」只需写清原始意图并选择受理 Agent，正式合同由 Agent 补全</span></li>
             </ol>
           </section>
@@ -327,7 +327,7 @@
           </div>
           <button type="button" class="icon-button dialog-close" title="关闭" aria-label="关闭">×</button>
         </div>
-        <p class="form-hint task-intake-hint">写下你想完成的事情，再选择一名 Agent。它会在受理后整理任务细节；当前未连接的 Agent 也可以接收任务。</p>
+        <p class="form-hint task-intake-hint">写下你想完成的事情，再选择一名 Room 成员。Agent 会在受理后整理任务细节。</p>
         <label>任务说明 <textarea id="task-raw-description-input" name="raw_description" rows="6" maxlength="20000" required placeholder="例如：检查登录流程的异常处理，并补充必要的自动化测试"></textarea></label>
         <label>受理 Agent
           <select id="task-target-agent-input" name="target_member_id" required>
@@ -407,7 +407,7 @@
             <option value="">正在加载可受理 Agent…</option>
           </select>
         </label>
-        <p class="form-hint" id="task-assign-agent-empty">在线 Agent 立即派发；标注「已接入 · 当前离线」的 Agent 会在重新接入后受理该指派。</p>
+        <p class="form-hint" id="task-assign-agent-empty">指派给 Room 成员。Agent 同步后可确认受理，指派不会自动启动 Agent。</p>
         <label>改派说明 <textarea id="task-assign-note" rows="3" placeholder="可选，说明为什么需要改派"></textarea></label>
         <div class="dialog-actions">
           <button type="button" class="secondary-button dialog-close">取消</button>

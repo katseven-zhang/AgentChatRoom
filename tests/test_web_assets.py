@@ -454,9 +454,9 @@ def test_web_bootstrap_and_phase_one_local_agent_hooks_are_complete():
     assert "agent.member_status !== \"revoked\"" in javascript
     assert "currentAgentRoster(snapshot.agent_identities)" in javascript
     assert "可选择所有已接入且未吊销的 Agent" in javascript
-    assert "当前未连接的 Agent 会在重新接入后受理任务" in javascript
-    assert "target.connection_status === \"connected\" ? \"已连接\" : \"未连接\"" in javascript
-    assert "function connectedAgentCount(agentIdentities)" in javascript
+    assert "assigned_to_member_id: targetValue" in javascript
+    assert "target.active_session_ids" not in javascript
+    assert "connection_status" not in javascript
 
 
 def test_web_styles_cover_versioned_task_and_assignment_states():
@@ -787,12 +787,13 @@ def test_web_supports_human_reading_and_guided_interactions():
     assert ".msg-heading" in stylesheet
     assert ".project-group-header" in stylesheet
     assert ".new-message-notice" in stylesheet
-    assert ".agent-item.is-disconnected" in stylesheet
+    assert ".agent-item.is-disconnected" not in stylesheet
+    assert stylesheet.count("--member-joined:") == 2
     assert "snapshot.agent_identities" in javascript
-    assert "当前连接" in javascript
-    assert "累计" in javascript and "次接入" in javascript
-    assert 'app.css?v=1.0.0-central55' in markup
-    assert 'app.js?v=1.0.0-central56' in markup
+    assert "当前连接" not in javascript
+    assert "${roster.length} 个成员" in javascript
+    assert 'app.css?v=1.0.0-central56' in markup
+    assert 'app.js?v=1.0.0-central57' in markup
     assert len(re.findall(r'<script\b[^>]*src="/assets/app\.js', markup)) == 1
     assert 'id="task-history-filter"' in markup
     assert "function loadTaskHistory(" in javascript
@@ -1527,9 +1528,9 @@ const outcomes = {};
 outcomes.rendersAllThree = (html.match(/agent-item/g) || []).length === 3;
 outcomes.modelShown = html.includes('模型 GPT-5');
 outcomes.unknownFallbacks = (html.match(/模型 unknown/g) || []).length === 2;
-outcomes.detailsPreserved = html.includes("软件: codex") && html.includes("本次角色: executor") && html.includes("最后心跳:");
-outcomes.disconnectedBadge = html.includes('已接入 · 未连接');
-outcomes.offlineSortedLast = html.indexOf('agent-item') < html.indexOf('is-disconnected');
+outcomes.detailsPreserved = html.includes("软件: codex") && html.includes("本次角色: executor") && html.includes("最后活动:");
+outcomes.joined = (html.match(/已加入/g) || []).length === 3;
+outcomes.noPresence = !/最后心跳|未连接|is-disconnected/.test(html);
 // 模型缺失必须显式 unknown；渲染层绝不硬编码厂商名或猜测模型。
 console.log(JSON.stringify(outcomes));
 """,
@@ -1543,8 +1544,8 @@ console.log(JSON.stringify(outcomes));
         "modelShown": True,
         "unknownFallbacks": True,
         "detailsPreserved": True,
-        "disconnectedBadge": True,
-        "offlineSortedLast": True,
+        "joined": True,
+        "noPresence": True,
     }
     # 渲染层不得按厂商名分支：renderAgents 段不允许出现厂商字面量比较。
     agent_section = javascript[start:end]
@@ -2532,6 +2533,8 @@ renderAgents([agent]);
 const writesAfterSameData = agentList.writes;
 
 renderAgents([{ ...agent, last_heartbeat: "hb-2" }]);
+if (agentList.writes !== 1) throw new Error("heartbeat rebuilt the roster");
+renderAgents([{ ...agent, last_activity_at: "act-2" }]);
 const writesAfterChangedData = agentList.writes;
 
 if (writesAfterSameData !== 1 || writesAfterChangedData !== 2) {
@@ -3228,6 +3231,8 @@ renderAgents([agent]);
 const writesAfterSameData = agentList.writes;
 
 renderAgents([{ ...agent, last_heartbeat: "hb-2" }]);
+if (agentList.writes !== 1) throw new Error("heartbeat rebuilt the roster");
+renderAgents([{ ...agent, last_activity_at: "act-2" }]);
 const writesAfterChangedData = agentList.writes;
 
 if (writesAfterSameData !== 1 || writesAfterChangedData !== 2) {

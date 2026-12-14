@@ -204,9 +204,16 @@ class ServiceBoundToolManager(CompatibleToolManager):
         except DomainError as error:
             return {"ok": False, **error.as_dict()}
         bootstrap_lock = None
-        if self.local_http and name == "room_bootstrap":
+        if self.local_http and name in {"room_bootstrap", "session_leave"}:
             bootstrap_lock = self._bootstrap_locks.setdefault(session_key, asyncio.Lock())
             await bootstrap_lock.acquire()
+        elif self.local_http:
+            # Wait for an in-flight binding transition; ordinary calls still
+            # run concurrently with peers.
+            gate = self._bootstrap_locks.get(session_key)
+            if gate is not None:
+                async with gate:
+                    pass
         key_token = _active_binding_key.set(session_key)
         previous_binding = _runtime_binding.get()
         if self.service_provider is not None:
@@ -293,9 +300,10 @@ class ServiceBoundToolManager(CompatibleToolManager):
                         "This MCP Session is already bound to another Project; open a new client task Session",
                         status_code=409,
                     )
-                # Rebinding fails closed from here: no tool may act on a workspace
-                # the client can no longer show.
-                persist_runtime_binding(session_key, None)
+                # Remote/stdio callers must prove workspace access again. Local
+                # named projects keep their validated binding until replacement.
+                if not self.local_http:
+                    persist_runtime_binding(session_key, None)
                 _runtime_binding.set(None)
                 try:
                     roots = [] if self.local_http else await collect_mcp_workspace_roots(
@@ -322,7 +330,8 @@ class ServiceBoundToolManager(CompatibleToolManager):
                     # restorable while the live binding stays cleared; otherwise the
                     # next bootstrap reports room_session="created" with no inherited
                     # task, while the still-online old Session blocks reclaim.
-                    retain_pending_restore(session_key, restored)
+                    if not self.local_http:
+                        retain_pending_restore(session_key, restored)
                     raise
                 # The pre-clear binding is offered to the domain so a live
                 # runtime restores its existing Session instead of creating a
@@ -353,34 +362,48 @@ class ServiceBoundToolManager(CompatibleToolManager):
                 context=context,
                 convert_result=convert_result,
             )
+            # FastMCP's wire path returns (content, structured_content), unlike
+            # direct tool calls. Decide lifecycle transitions on the same payload.
+            payload = result[1] if isinstance(result, tuple) and len(result) == 2 else result
+            succeeded = isinstance(payload, dict) and payload.get("ok") is True
             if name == "room_bootstrap":
                 # Read the binding back from the shared registry rather than the
                 # ContextVar: a synchronous tool runs in a worker thread, so a
                 # binding it stored is visible here but its ContextVar write is
                 # not. Re-persisting the stale local value would clear it.
                 persist_runtime_binding(session_key, get_runtime_binding(session_key))
-                if isinstance(result, dict) and result.get("ok") is True:
+                if succeeded:
                     # The Session is live again under this transport; the orphan
                     # record that only existed to survive a preparation failure has
                     # no job left and must not outlive the binding it restored.
                     drop_pending_restore(session_key)
-                elif self.local_http:
+                elif self.local_http and get_runtime_binding(session_key) is None:
                     retain_pending_restore(session_key, restored)
             elif name == "session_leave":
                 # Only a leave the domain actually accepted may destroy the binding.
                 # The tool answers a rejection with a normal `ok: False` envelope, so
                 # without this check a failed leave still erased the sole in-memory
                 # copy of the Session Token while presence kept the Session online.
-                leave_succeeded = bool(
-                    isinstance(result, dict) and result.get("ok") is True
-                )
+                leave_succeeded = succeeded
                 if leave_succeeded:
                     persist_runtime_binding(session_key, None)
                     clear_bindings_for_agent_session(
                         str(forwarded.get("session_id") or "")
                     )
                 else:
-                    _retain_session_leave_binding(result)
+                    _retain_session_leave_binding(payload)
+            elif (
+                self.local_http and restored is not None and restored.agent_key.strip()
+                and self.presence is not None
+                and succeeded
+                and get_runtime_binding(session_key) is restored
+            ):
+                # Adoption can resume directly with a lease or task operation,
+                # without a new bootstrap/sync. Only touch the in-memory registry.
+                self.presence.ensure_registered(
+                    restored.project_id, restored.session_id, restored.token,
+                    agent_key=restored.agent_key, transport_key=session_key, lease_only=True,
+                )
             return result
         except DomainError as error:
             payload = {"ok": False, **error.as_dict()}
@@ -883,6 +906,12 @@ def session_transport_state(project_id: str, session_id: str) -> str:
                 and str(getattr(binding, "project_id", "")) == str(project_id)
                 and str(getattr(binding, "session_id", "")) == str(session_id)
             ):
+                if getattr(binding, "local_http", False) and _local_session_manager_ref:
+                    manager = _local_session_manager_ref()
+                    if manager is not None and not transport_session_active(
+                        manager, key[len(HTTP_TRANSPORT_KEY_PREFIX):]
+                    ):
+                        continue
                 return "alive"
         candidates = [
             (transport_id, binding)
@@ -1266,6 +1295,7 @@ def _register_local_presence(payload: dict[str, Any]) -> None:
             token,
             agent_key=str(agent.get("agent_key") or agent["id"]),
             transport_key=_active_binding_key.get() or "",
+            lease_only=bool(payload.get("local_http")),
         )
 
 
@@ -1281,20 +1311,23 @@ def _ensure_local_presence(project_id: str, session_id: str, token: str) -> None
     manager = _active_presence_manager()
     if manager is None:
         return
-    binding = get_runtime_binding()
+    binding = get_runtime_binding(_active_binding_key.get())
     agent_key = ""
+    lease_only = False
     if (
         binding is not None
         and binding.session_id == session_id
         and binding.project_id == project_id
     ):
         agent_key = binding.agent_key
+        lease_only = binding.local_http
     manager.ensure_registered(
         project_id,
         session_id,
         token,
         agent_key=agent_key,
         transport_key=_active_binding_key.get() or "",
+        lease_only=lease_only,
     )
 
 
@@ -1583,7 +1616,8 @@ def room_bootstrap(model: str = "", project_name: str = "") -> dict[str, Any]:
     Local stdio is zero-parameter. A multi-Project HTTP configuration supplies
     only its non-secret Project credential name; all tokens stay in MCP config.
     """
-    set_runtime_binding(None)
+    if _local_http_project.get() is None:
+        set_runtime_binding(None)
     bound = _bound_service_provider.get() is not None
     identity = _bootstrap_http_identity.get() if bound else _configured_local_identity()
     if identity is None:
@@ -1650,6 +1684,8 @@ def room_bootstrap(model: str = "", project_name: str = "") -> dict[str, Any]:
         local_http=local_project_id is not None,
     )
     if outcome.binding is None:
+        if local_project_id is not None:
+            set_runtime_binding(None)
         payload = dict(outcome.public)
         details = {
             "required_action": payload.get("required_action"),
@@ -1679,6 +1715,7 @@ def room_bootstrap(model: str = "", project_name: str = "") -> dict[str, Any]:
                 "agent_key": outcome.binding.agent_key,
             },
             "token": outcome.binding.token,
+            "local_http": outcome.binding.local_http,
         }
     )
     return {"ok": True, "result": outcome.public}

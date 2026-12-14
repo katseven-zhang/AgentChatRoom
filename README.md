@@ -403,7 +403,7 @@ Linux 或 macOS：
 2. 本机部署可点击“选择文件夹”打开系统目录选择器，也可手工填写需要协作的项目文件夹；取消选择不会修改原输入。该路径只保存在运行数据库和 checkout 本地登记中，不会写入公开仓库配置。
 3. 点击“接入 Agent”，选择“首次配置软件”或“已配置软件，加入本项目”。使用统一的 HTTP 接入；确认可选的历史 Agent、有效期和权限后签发。首次配置生成完整提示词，加入项目生成增量合并提示词，无需粘贴现有配置。
 4. 复制整段提示词交给 Agent，由它确认当前客户端的配置位置和 JSON / TOML 等格式，更新 `agentchatroom` 条目并重载 MCP。stdio 与 Bridge 保留 CLI / API 兼容入口，远程 OAuth 接入位于系统设置。
-5. 按页面提示重启客户端、重新加载 MCP 或新开会话。配置文件已写入不等于已经连接，必须等左侧显示该软件在当前 Room“已连接”。左侧已连接只表示 MCP 连接 Presence，不等于当前模型对话已经同步。
+5. 按页面提示重启客户端、重新加载 MCP 或新开会话。首次成功加入后，Room 左侧用绿点和“已加入”标记成员。它表示成员资格，不能用来判断客户端是否运行或当前对话是否同步。
 6. Agent 开始工作前调用一次 `room_bootstrap`。不要读取或修改 `mcp.json` / `config.toml`，也不要检查源码或数据库；只有该工具返回 `identity_not_configured` 时才回到 Web“接入 Agent”重新生成 HTTP 配置。
 7. 在 Room 动态中查看消息、模型标签、任务进展、文件占用、验证结果和事件顺序。动态与最近活动里展示的事件编号是项目内序号（同一 Project 从 1 连续递增；不同 Project 各自独立编号）；分页游标、深链 `#event-N` 与 Agent 引用同样使用项目内序号，不再暴露全局事件 ID。Room 动态默认勾选“只看消息动态”，仅展示普通消息、决策、阻塞三类消息事件；加入/离开 Room、连接状态、任务状态、租约等系统事件默认隐藏，取消勾选即可查看全部动态。该筛选只作用于面板展示（首次加载、实时追加、刷新和切换项目共用同一过滤），事件本身仍完整追加记录，任务详情时间线与审计查询不受影响。
 总览「最近活动」卡片按项目域呈现：标题旁标注当前项目（切换项目即随之更新），列表仅含当前所选项目的事件；每条动态的标题头部展示操作者名字（按事件主体关联接入会话解析，消息类无法对应会话时降级为「用户」、系统类降级为「系统」，不显示 undefined）。自 #150 起卡片为真实时间倒序流：每条事件独立成行（独立序号 #XXX、主体、动作、时间与摘要），不再折叠聚合；每页固定 5 行，支持「上一页 / 下一页 · 第 X / Y 页 · 共 Z 条」翻页，末页不足 5 行以占位行补齐避免高度跳动。该视图仅作用于卡片展示，Room 动态完整流与 append-only 事件历史仍逐条完整保留。发送框自 #149 起只保留输入框与「发送」按钮：人工发送固定使用公共频道、普通消息、普通优先级，无需配置协议参数；决策/阻塞/任务关联等场景由 Agent 经 MCP/CLI 发送。
@@ -554,13 +554,15 @@ Web「接入 Agent」向导只提供 **HTTP 直连**。首次配置直接签发�
 
 #### 本机 HTTP 按项目名接入
 
-本机 HTTP MCP 按连接跟踪工具调用携带的 `_meta.chatSessionId`。收到 Trae 的 `notifications/trae/session_stop` 时，只有该连接中已匹配的最后一个对话停止，才暂停对应的后台心跳。在线状态与文件租约按原有期限自然到期，任务归属保留。重新 bootstrap 或成功同步后恢复保活。缺少对话关联时，仍按连接断开和空闲回收处理。
+本机 HTTP MCP 按连接跟踪 `_meta.chatSessionId`。收到 Trae 的 `notifications/trae/session_stop` 时，只有该连接中已匹配的最后一个对话停止，才暂停对应的后台续租。文件租约按自身期限自然到期，成员与任务归属保留。重新 bootstrap 或成功同步后恢复维护。
 
 将 `[server].mcp_local_port` 设为与管理端口及远程端口不同的可用端口，再重启服务。默认值 `0` 关闭本机入口，环境变量 `AGENTCHATROOM_MCP_LOCAL_PORT` 优先于配置文件。入口固定监听 `127.0.0.1`，使用与主入口相同的 MCP 路径。Cloudflare Tunnel 的目标使用 `[remote].port` 指定的 OAuth 入口。
 
 在 Project 页面打开「接入 Agent」，选择接入场景并复制本机接入提示词。采用本机接入与远程 OAuth 的部署可将 \`[server].mcp_http_enabled\` 设为 \`false\`，使用专用的本机 HTTP 与远程 OAuth 端口。每个客户端在同一台电脑配置一次本机 MCP，沿用稳定的软件身份。后续每个工作区只需要在新对话调用 `room_bootstrap(project_name="已登记的 Project 名称")`。同名 Project 必须先在管理端消除歧义。服务端将会话绑定到该 Project 并采用其现存的本机根目录，客户端 roots 不参与本机入口的选择。能访问回环端口的本机进程可以选择任意已登记且根目录可用的 Project。浏览器来源由 MCP 的回环监听 Origin 校验处理。
 
-本机 HTTP MCP 连接在空闲期间保持有效。客户端主动发送 `DELETE` 时，服务端结束对应传输。恢复连接时，客户端继续使用原来的 `Mcp-Session-Id`，服务端在内部映射到新传输。相同软件身份在同一服务进程仍保有 Room 绑定时可以恢复原 Room Session。服务重启后，客户端可沿用原传输 ID，按项目名重新 bootstrap，原任务通过 reclaim 流程恢复。在线状态和文件租约仍由心跳与各自的有效期决定。
+本机 HTTP MCP 连接在空闲期间保持有效。意外断线后沿用原 `Mcp-Session-Id`，同一服务进程仍保有绑定且软件身份匹配时可恢复原 Room Session。重复 bootstrap 与同连接的工具调用协调，避免读到重绑中间状态。客户端主动 `DELETE` 表示放弃该传输；新连接或服务重启后按项目名重新 bootstrap，原任务按 reclaim 流程恢复。新会话不能自动继承另一对话的执行权。
+
+本机 HTTP 持久会话不再定期写入在线心跳。原有后台维护开关与间隔控制租约维护：每轮批量查询有效租约，只为仍有有效租约的本机连接认证并续租，不写入活动时间，不复活过期租约。已确认存活的本机传输仍保护执行权；显式接管规则不变。其他传输的认证保活与 Session 诊断字段继续兼容。
 
 Project 名称缺失或写错时，错误 details 返回当前凭据包中可用的 `available_project_names` 和全部已配置的 `configured_project_names`，供 Agent 按已有名称重试。某个 Project Token 已过期时返回 `project_credential_expired` 并要求续期；已吊销时返回 `project_credential_revoked` 并要求重新签发和更新凭据包。即使包内全部 Project Token 都已失效，MCP 仍允许建立一个零权限诊断连接，只能获得上述 bootstrap 恢复动作，不能创建 Room Session 或执行项目读写。
 
@@ -739,9 +741,9 @@ room_bootstrap
 
 `lease_conflict_policy` 只作用于提交前检查 `check_leases`：`advisory` 返回冲突清单并放行（由调用方决定），`pre_commit_block` 拒绝并写入 `lease.pre_commit_blocked` 事件；申请阶段的冲突始终拒绝，与该设置无关。非法策略值由统一配置校验拒绝。项目设置中的「协作角色约定」（roles）只是团队协作约定的可读记录（自动去重去空），不参与任何权限判定；Agent 的实际职责由会话角色、成员权限与任务分工决定。
 
-### 指定 / 改派 Agent（含离线延迟指派）
+### 指定 / 改派 Agent（按成员异步受理）
 
-任务详情中的「指定 Agent」候选来自本 Project 所有已接入且未吊销的 Agent 身份：当前连接的 Agent 按活动 Session 立即派发；曾接入但暂时离线的 Agent 明确标注「已接入 · 当前离线」，可被指定为延迟指派。延迟指派同时记录持久身份和当时的目标 Session（事件留痕 `assigned_to_member_id` 与目标是否离线）；该身份之后任一合格 Session 都可受理，不会转移给其他身份。已吊销、未知或从未接入过的身份会被领域服务明确拒绝。在线 Agent 的既有指派行为保持不变，REST、MCP、Web 复用同一领域服务。
+任务详情中的「指定 Agent」统一提交本 Project 已加入且未吊销的成员 `assigned_to_member_id`。指派不会启动 Agent；手动或定时启动并同步后，该成员的合格 Session 可以确认受理。受理前不产生执行权，其他身份不可代领。未知、从未接入或已吊销的身份会被拒绝。
 
 重新指派是原子操作：对新目标创建 pending 指派时，同一任务指向其他目标的待确认指派会在同一写事务内失效（`response_note` 记为稳定代码 `reassignment`，留 `task.assignment_cancelled(by=reassign)` 事件），因此任意时刻任务至多一个待确认指派；被失效的旧目标再次确认会收到结构化拒绝，不能重新夺回任务。指派状态与任务状态分离展示：待确认指派不冒充已认领或执行中；被释放或改派终结的旧指派分别显示「因任务释放失效」「因改派失效」，只有用户明确取消任务才显示「任务已取消」。释放失效的 `response_note` 是 `task_release:<原因码>`，取消任务是 `task_cancellation`。界面按这些代码显示，不靠英文说明原文。未填写说明的指派显示「未填写说明」。
 
@@ -777,7 +779,7 @@ room_bootstrap
 
 配置助手只负责首次安装或明确缺失配置，不得声称已经连接或同步。`room_bootstrap` 不编辑第三方客户端配置文件，不认领任务，不改写历史事件。兼容期仍可显式传入 `project_id` / `session_id` / `token`，但必须与当前绑定一致；跨 Project 或旧 Session 会被拒绝。非目标：不要求所有 MCP 客户端都支持自动 Resource 注入，也不把完全零调用作为首版硬要求。
 
-Web「接入 Agent」区分 Project 凭据、软件配置、进程连接（MCP Presence）、Room Session、当前对话同步。浏览器无法观察某个模型对话是否已同步，因此不会把左侧「已连接」画成「当前对话已同步」。首次配置和加入项目的签发结果把明文 Project↔Token 映射、含凭据包的 MCP 配置和场景指令合成一份一次性提示词；接入后第一步调用 `room_bootstrap(project_name="<目标 Project 名称>")` 并核对返回的 Project 名称与 root_path。恢复连接使用另一份不签发 Token 的提示词。一个客户端保留一个 `agentchatroom` MCP 配置，每个任务建立自己的轻量 MCP Session；同一 Agent 同时处理多个 Project 时，各 Session 一次绑定各自凭据并保持并行，不在项目间来回重连。出现凭据名称不存在、Token 失效、项目不匹配或 Session 过期时立即停止消息、任务、文件占用等写操作，只按唯一 required_action 恢复。生效顺序为应用完整配置 → 重载客户端 MCP → 按名称 bootstrap 核对项目 → 之后才允许写操作。CLI `room-bootstrap` 复用同一领域服务，成功结果也不打印 Session Token。它先做 `validate_runtime_settings`，再经 `require_running_service` 确认本机服务锁被持有，然后才打开数据库或写 checkout。服务未启动时以 `service_unavailable`（`required_action=start_configured_service`）失败，`process_connected` 为 false，不建库、不改 `AGENTS.md`。成功时 `process_connected` 来自这次存活证明，而不是固定写成 true。PostgreSQL 缺少连接串时在碰数据库之前给出配置错误，而不是一段 traceback。
+Web「接入 Agent」区分软件配置、成员资格、Room Session 和当前对话同步。浏览器无法观察某个模型对话是否已同步。使用凭据包的接入方式会把明文 Project↔Token 映射、含凭据包的 MCP 配置和场景指令合成一份一次性提示词；本机 HTTP 直连无需这份凭据。接入后第一步调用 `room_bootstrap(project_name="<目标 Project 名称>")` 并核对返回的 Project 名称与 root_path。恢复连接使用另一份不签发 Token 的提示词。一个客户端保留一个 `agentchatroom` MCP 配置，每个任务建立自己的轻量 MCP Session；同一 Agent 同时处理多个 Project 时，各 Session 一次绑定各自项目并保持并行，不在项目间来回重连。出现凭据名称不存在、Token 失效、项目不匹配或 Session 过期时立即停止消息、任务、文件占用等写操作，只按唯一 required_action 恢复。生效顺序为应用完整配置 → 重载客户端 MCP → 按名称 bootstrap 核对项目 → 之后才允许写操作。CLI `room-bootstrap` 复用同一领域服务，成功结果也不打印 Session Token。它先做 `validate_runtime_settings`，再经 `require_running_service` 确认本机服务锁被持有，然后才打开数据库或写 checkout。服务未启动时以 `service_unavailable`（`required_action=start_configured_service`）失败，`process_connected` 为 false，不建库、不改 `AGENTS.md`。成功时 `process_connected` 来自这次存活证明，而不是固定写成 true。PostgreSQL 缺少连接串时在碰数据库之前给出配置错误，而不是一段 traceback。
 
 主端口 HTTP MCP 会话过期与恢复：服务端按 `server.mcp_http_session_idle_timeout_seconds`（默认 1800 秒，与 MCP SDK 对多数部署的建议一致，`AGENTCHATROOM_MCP_HTTP_SESSION_IDLE_TIMEOUT_SECONDS` 优先于配置文件）回收闲置过久的 stateful MCP Session，使被遗弃 transport 的 Presence 心跳不会永久保活旧 Session，旧任务所有者仍会离线并可被同身份显式 reclaim。对未知或已回收的 `mcp-session-id`，服务端保持 MCP 规范要求的 HTTP 404，同时在该 JSON-RPC 错误的 `data` 中给出机器可识别状态 `code=mcp_session_expired`、唯一恢复动作 `required_action=reconnect_mcp_session` 与 `reconnect_hint` 文案，并附加 `x-agentchatroom-mcp-session: expired` 响应头，便于网关、日志与客户端识别。恢复动作只有一步：重新初始化会话（在客户端重新加载一次 `agentchatroom` 连接器）后重新 `room_bootstrap`；新 Session 继续原 Project，旧 Session 若有未完成任务必须由同软件身份显式 `task_claim(reclaim=true)` 接管，不会静默转移任务或改写历史。仓库自带的 stdio Bridge 收到该状态时至多自动重新 initialize 一次，用同一凭据、同一软件身份与同一请求 id 重放（幂等）；识别信号有两种形状，必须都认，因为取决于请求是怎么发出去的：直接用 HTTP 的调用方看到的是规范要求的 404（带 `x-agentchatroom-mcp-session: expired` 头或 expired 载荷），而经 MCP SDK 客户端的调用方**根本看不到状态码**——SDK 的 transport 把对请求的 404 就地转成带内 JSON-RPC 错误 `32600 "Session terminated"` 并以 `McpError` 抛出（且常被 anyio 的 TaskGroup 包成 ExceptionGroup），只检查 `exception.response.status_code` 的判定对它是死代码，结果是会话过期被误报成“中心不可达，请启服务或改 AGENTCHATROOM_SERVER_URL”，自动重初始化预算永远走不到。两种形状都由同一个 `expired_session_exception` 判定（含沿 `__cause__`/`__context__` 与异常组向下遍历），因此 SDK 客户端也能自动恢复；那一次重放仍失败、或第三方直连客户端不支持自动恢复时，返回 `mcp_session_expired` 与一次人工重载指令，不无限重试。默认 1800 秒可用 TOML 或环境变量覆盖，取值必须为正数。
 
@@ -919,10 +921,10 @@ GUI 的在线/离线巡检走 `list_session_presence(project_id)`，只返回 `i
 MCP 保活注册表先查内存再决定是否查库。`room_sync`、`session_heartbeat`、`message_post` 每次成功后都会调用一次 `ensure_registered`，用来在 MCP 进程重启后自动恢复后台心跳；这条路径原先在判定「该 Session 是否已在注册表里」之前，就为了补一个 `agent_key` 而重建整块 Room 看板，所以每个热调用都付一次全量投影，且投影成本随项目内 Session 数量增长。现在已注册的 Session 在内存判定处直接返回，零数据库访问；确实需要补身份时走 `session_agent_key(project_id, session_id)`，只读那一行（仍按 Project 限定，别的 Project 或已不存在的 Session 依旧不会被登记，行为不变）；而 `bootstrap`/`room_join` 已知的 `agent_key` 由当前 Runtime 绑定直接带入调用，正常路径连这一次读也省掉。实测（30 个 Session 的项目、200 次已注册热调用）：修复前 2800 条 SQL（14 条/次）、516.4ms；修复后 0 条 SQL、0.1ms。把项目扩到 120 个 Session 时修复前单次耗时从 2.289ms 涨到 3.910ms 而 SQL 条数不变（看板投影随规模变贵），修复后仍为 0 条 / 平坦。
 
 后台 stdio/Bridge 进程与共享 HTTP transport Session 只负责连接 Presence。HTTP 服务按实际 MCP transport 绑定后台保活，多个并行 Session 分别刷新；transport 结束后停止保活并关闭对应 Room Session。所有 Presence 触点（登记、热调用复活保活、显式离开摘除）都经同一个解析器取「本次调用绑定的管理器，取不到才用进程级 stdio 管理器」；此前显式 `session_leave` 只碰全局那个，所以 HTTP 形态下会话已在领域层关闭、按 transport 绑定的注册表却毫不知情，保活会一直刷新这个已关闭会话直到下一次心跳失败才摘掉，stdio 形态不受影响（本来就只有一个全局管理器）。客户端侧的 stdio Bridge 也照同一套规则摘除登记：显式 `session_leave` 之后不再心跳那个会话——登记的键按中心实际关闭的 Session（响应里的 `agent.id`，其次才是客户端自带的 `session_id`）来删，而不是拿请求里可能根本没填的 `session_id`（协议上它由服务端从凭据绑定补齐，早先按空字符串去删等于没删，离开过的会话每个周期都要重开一个上游 transport、吃一次被拒的写入和一条 warning）；心跳返回的错误码只要落在共享词汇 `PRESENCE_DROP_ERROR_CODES`（`session_not_found`、`invalid_session_token`、`session_closed`、`session_token_expired`）里就立刻摘除，服务端 presence 与 Bridge 用同一个集合，不再各写一份。部分客户端断开时不会发送 MCP `DELETE`，主端口因此对无任何 HTTP 请求的 stateful transport 做有界回收，默认 1800 秒，可通过 `[server].mcp_http_session_idle_timeout_seconds` 或 `AGENTCHATROOM_MCP_HTTP_SESSION_IDLE_TIMEOUT_SECONDS` 配置。被回收 transport **只停止后台保活**（该 transport 的绑定与 presence 登记一并摘除），**不关闭 Room Session**；Session 由 `session_leave`、凭据失效或心跳超时的既有路径关闭。因此旧任务所有者不会被永久误判为在线，也不会因为一次 transport 回收就丢掉自己的 Session；之后使用该连接须重新 bootstrap，并按任务实际状态显式 reclaim。被拒绝的 `session_leave` 不改变任何东西：只有领域确实接受的那次离开才会清除本 transport 的绑定、该 Session 的其他绑定与 presence 登记；凭据门禁拒绝、运行上下文不匹配（自带了别的 token）、Token 已过期或会话已关闭这些失败路径都保留原绑定，返回结构化的 `ok: false` 并在 `details.required_action=retry_leave_or_continue_with_current_binding`、`details.binding_retained=true` 说明“这次没离开成功，你原来的 Session 仍然可用”，因为 Session Token 只存在于本进程内存且不会再对外给出——一旦在失败时清掉，调用方就再也无法寻址自己的 Session，而 presence 仍显示在线，`task_claim(reclaim=true)` 被 `task_owner_session_connected` 拒绝，其租约继续挡住其他 Agent。`session_heartbeat` 只刷新连接存活，
-不再依赖 Agent 主动提交 `working`、`idle` 或 `blocked`。左侧显示已连接/未连接、
+不再依赖 Agent 主动提交 `working`、`idle` 或 `blocked`。左侧显示成员资格、
 当前任务阶段和最后活动；任务认领、Work Report、独立 Review 与 Integration 才是
 工作进展的事实来源。Work Report 会自动释放该任务的文件 Lease。
-左侧只展示当前有效的已注册软件身份；有效但暂时断开的成员仍显示“未连接”。已吊销成员不会进入当前 Agent roster、Agent 数量或当前连接数，但其历史 Session、消息、任务关联和审计记录仍保留。项目成员管理默认历史视图继续显示已吊销成员并标注“已吊销”；旧版本中没有绑定持久软件身份的临时验证 Session 也仍保留在审计记录中，不再作为 `Runtime Check`、`Codex Review` 等独立 Agent 展示。新建任务的受理 Agent 候选包含所有已接入且未吊销的身份，当前未连接也可以先提交，待该 Agent 重新接入后受理；已吊销成员始终不可选择。
+Room 成员按持久身份去重（`agent_identities[].membership_status=joined`）。会话关闭、重启、心跳过期和最近会话分页都不会移除成员。左侧按名称稳定排序，最后活动取该成员的 Room 事件时间，不用后台心跳推算。撤销成员后从名单、成员计数与指派候选中移除，历史记录保留。无持久身份的临时 Session 不计为成员。浏览器仅在事件流断开时用快照刷新作为后备，不单独轮询在线状态。
 任务被取消后即为终止状态，不再进入独立验证或最终集成；Web 会明确显示
 “已取消 / 无需验证 / 无需集成”，避免把取消任务误解为仍有待办。这条终局性由
 `contracts.task_view` 的取消守卫实现：只要执行面是 `cancelled`，投影就是

@@ -1,8 +1,63 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
+from datetime import timedelta
+
+from agentchatroom import services
 
 from agentchatroom.presence import LocalPresenceManager
+
+
+def test_old_transport_check_cannot_remove_adopted_registration(service):
+    def check(key):
+        assert key == "old"
+        manager.ensure_registered("p", "s", "token", transport_key="new")
+        return False
+
+    manager = LocalPresenceManager(service, enabled=True, interval_seconds=60, transport_check=check)
+    manager.register("p", "s", "token", agent_key="worker", transport_key="old")
+    manager.heartbeat_once()
+    assert manager._sessions["s"].transport_key == "new"
+
+
+def test_roster_survives_leave_and_session_page_eviction(service, project):
+    pid = project["id"]
+    first = service.join_room(pid, name="A", client="worker-a", model="one", agent_key="a")
+    service.leave_session(pid, first["agent"]["id"], first["token"])
+    for _ in range(2):
+        service.join_room(pid, name="B", client="worker-b", model="two", agent_key="b")
+    service.settings = replace(service.settings, snapshot_session_limit=1)
+    snapshot = service.snapshot(pid)
+    assert len(snapshot["agents"]) == 1
+    assert [(m["name"], m["membership_status"], m["session_count"])
+            for m in snapshot["agent_identities"]] == [("A", "joined", 1), ("B", "joined", 2)]
+    assert snapshot["agent_identities"][0]["current_model"] == "one"
+
+
+def test_local_maintenance_renews_only_live_leases_without_touching_activity(service, project, monkeypatch):
+    pid = project["id"]
+    joined = service.join_room(pid, name="A", client="worker", model="test", persistent_session=True)
+    sid, token = joined["agent"]["id"], joined["token"]
+    manager = LocalPresenceManager(service, enabled=True, interval_seconds=60)
+    manager.register(pid, sid, token, agent_key="worker", lease_only=True)
+    before = service.snapshot(pid)["agents"][0]["last_heartbeat"]
+    manager.heartbeat_once()
+    assert service.snapshot(pid)["agents"][0]["last_heartbeat"] == before
+    service.acquire_lease(pid, session_id=sid, token=token, path_pattern="work.txt")
+    snapshot = service.snapshot(pid)
+    later = services.utc_now() + timedelta(seconds=service.settings.heartbeat_timeout_seconds + 1)
+    monkeypatch.setattr(services, "utc_now", lambda: later)
+    manager.heartbeat_once()
+    refreshed = service.snapshot(pid)
+    assert refreshed["leases"][0]["expires_at"] > snapshot["leases"][0]["expires_at"]
+    assert refreshed["agents"][0]["last_heartbeat"] == before
+    assert refreshed["agent_identities"][0]["last_activity_at"] == snapshot["agent_identities"][0]["last_activity_at"]
+    service.transport_liveness_check = lambda *_: "alive"
+    with service.database.connect() as db:
+        assert service._owner_liveness(db, pid, sid)["connected"]
+        service.transport_liveness_check = lambda *_: "gone"
+        assert not service._owner_liveness(db, pid, sid)["connected"]
 
 
 def test_same_identity_sessions_are_kept_alive_independently(service, project):

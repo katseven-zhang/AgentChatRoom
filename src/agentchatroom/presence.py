@@ -20,6 +20,7 @@ class PresenceSession:
     token: str
     agent_key: str
     transport_key: str = ""
+    lease_only: bool = False
 
 
 class LocalPresenceManager:
@@ -79,6 +80,7 @@ class LocalPresenceManager:
         *,
         agent_key: str,
         transport_key: str = "",
+        lease_only: bool = False,
     ) -> None:
         if not self.enabled:
             return
@@ -89,6 +91,7 @@ class LocalPresenceManager:
                 token=token,
                 agent_key=agent_key,
                 transport_key=transport_key,
+                lease_only=lease_only,
             )
 
     def ensure_registered(
@@ -99,6 +102,7 @@ class LocalPresenceManager:
         *,
         agent_key: str = "",
         transport_key: str = "",
+        lease_only: bool = False,
     ) -> bool:
         """Register a live session for background heartbeat if missing.
 
@@ -139,6 +143,7 @@ class LocalPresenceManager:
                 token=token,
                 agent_key=resolved_agent_key,
                 transport_key=transport_key,
+                lease_only=lease_only,
             )
             return True
 
@@ -162,6 +167,15 @@ class LocalPresenceManager:
         with self._lock:
             self._sessions.pop(session_id, None)
 
+    def _drop_if_current(self, checked: PresenceSession) -> bool:
+        # A transport adoption or a bootstrap can replace this registration
+        # while the background worker is outside the lock doing I/O.
+        with self._lock:
+            if self._sessions.get(checked.session_id) is not checked:
+                return False
+            del self._sessions[checked.session_id]
+            return True
+
     def unregister_transport(self, transport_key: str) -> None:
         """Pause keepalive without closing the Room Session or releasing leases."""
         with self._lock:
@@ -179,6 +193,12 @@ class LocalPresenceManager:
                 return
         with self._lock:
             sessions = list(self._sessions.values())
+        lease_owners = set()
+        if any(session.lease_only for session in sessions):
+            try:
+                lease_owners = self.room_service.active_lease_owners()
+            except Exception:
+                logger.exception("Could not list local leases for renewal")
         for session in sessions:
             if (
                 self.transport_check is not None
@@ -194,13 +214,20 @@ class LocalPresenceManager:
                 # able to submit. Explicit leave (session_leave, server shutdown,
                 # token revocation) remains the only event that closes a session
                 # and releases its leases.
-                self.unregister(session.session_id)
+                if not self._drop_if_current(session):
+                    continue
                 logger.info(
                     "Transport for session %s is gone; keepalive stopped",
                     session.session_id,
                 )
                 continue
             try:
+                if session.lease_only:
+                    if session.session_id in lease_owners:
+                        self.room_service.renew_session_leases(
+                            session.project_id, session.session_id, session.token
+                        )
+                    continue
                 self.room_service.heartbeat(
                     session.project_id,
                     session.session_id,
@@ -208,7 +235,7 @@ class LocalPresenceManager:
                 )
             except DomainError as error:
                 if error.code in PRESENCE_DROP_ERROR_CODES:
-                    self.unregister(session.session_id)
+                    self._drop_if_current(session)
                 if error.code == "session_closed":
                     # Explicit leave can close a session after this heartbeat
                     # copied its registration. The leave event is the fact to

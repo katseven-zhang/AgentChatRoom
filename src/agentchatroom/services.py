@@ -1918,13 +1918,12 @@ class AgentChatRoomService:
         identities: list[dict[str, Any]] = []
         for member_id, sessions in grouped.items():
             connected = [session for session in sessions if session["status"] != "offline"]
-            representative_pool = connected or sessions
             representative = max(
-                representative_pool,
+                sessions,
                 key=lambda session: (
                     str(session.get("last_activity_at") or ""),
-                    str(session.get("last_heartbeat") or ""),
                     str(session.get("created_at") or ""),
+                    str(session["id"]),
                 ),
             )
             session_ids = {str(session["id"]) for session in sessions}
@@ -1957,6 +1956,7 @@ class AgentChatRoomService:
                     "id": member_id,
                     "member_id": member_id,
                     "member_status": str(member.get("status") or "active"),
+                    "membership_status": "joined",
                     "agent_key": member_id,
                     "software_key": str(member_metadata.get("software_key") or ""),
                     "managed_identity": bool(
@@ -1981,7 +1981,7 @@ class AgentChatRoomService:
                     "current_task_status": str(current_task.get("status") or "")
                     if current_task
                     else "",
-                    "session_count": len(sessions),
+                    "session_count": int(member.get("session_count") or len(sessions)),
                     "active_session_count": len(connected),
                     "session_ids": [str(session["id"]) for session in sessions],
                     "active_session_ids": [str(session["id"]) for session in connected],
@@ -2015,7 +2015,6 @@ class AgentChatRoomService:
         return sorted(
             identities,
             key=lambda identity: (
-                identity["connection_status"] != "connected",
                 str(identity["name"]).casefold(),
                 str(identity["member_id"]),
             ),
@@ -2423,7 +2422,10 @@ class AgentChatRoomService:
             <= timedelta(seconds=self.settings.heartbeat_timeout_seconds)
         )
         transport_state = "not_checked"
-        if connected:
+        # Persistent local HTTP sessions don't send synthetic heartbeats.
+        # A live transport still protects a quiet parallel conversation.
+        persistent = owner["token_expires_at"] == "" and owner["left_at"] is None
+        if connected or persistent:
             state_check = self.transport_liveness_check
             if state_check is None:
                 transport_state = "unavailable"
@@ -2433,6 +2435,8 @@ class AgentChatRoomService:
                 )
                 if transport_state == "gone":
                     connected = False
+                elif persistent and transport_state == "alive":
+                    connected = True
         return {
             "owner": owner,
             "connected": connected,
@@ -5414,6 +5418,41 @@ Attach a workspace to a host, creating the host row if it is new.
         )
         return {"credential": credential, **registered, **joined}
 
+    def active_lease_owners(self) -> set[str]:
+        """One read per maintenance pass, independent of idle client count."""
+        with self.database.connect() as connection:
+            return {
+                row["session_id"] for row in connection.execute(
+                    "SELECT DISTINCT session_id FROM file_leases "
+                    "WHERE released_at IS NULL AND expires_at > ?", (iso_now(),)
+                ).fetchall()
+            }
+
+    def renew_session_leases(self, project_id: str, session_id: str, token: str) -> None:
+        """Renew local work without manufacturing activity or extending credentials."""
+        with self.database.connect(write=True) as connection:
+            self._authenticate(connection, project_id, session_id, token)
+            self._renew_session_leases(connection, project_id, session_id, iso_now())
+
+    @staticmethod
+    def _renew_session_leases(connection: Any, project_id: str, session_id: str, now: str) -> None:
+        leases = connection.execute(
+            """
+            SELECT id, ttl_seconds FROM file_leases
+            WHERE project_id = ? AND session_id = ? AND released_at IS NULL
+              AND expires_at > ?
+            """,
+            (project_id, session_id, now),
+        ).fetchall()
+        for lease in leases:
+            expires_at = (
+                utc_now() + timedelta(seconds=int(lease["ttl_seconds"]))
+            ).isoformat().replace("+00:00", "Z")
+            connection.execute(
+                "UPDATE file_leases SET expires_at = ?, renewed_at = ? WHERE id = ?",
+                (expires_at, now, lease["id"]),
+            )
+
     @idempotent_write("session.heartbeat", replay_guard="_session_replay_is_live")
     def heartbeat(
         self,
@@ -5436,22 +5475,7 @@ Attach a workspace to a host, creating the host row if it is new.
                 """,
                 ("online", now, token_expires_at, session_id),
             )
-            leases = connection.execute(
-                """
-                SELECT id, ttl_seconds FROM file_leases
-                WHERE project_id = ? AND session_id = ? AND released_at IS NULL
-                  AND expires_at > ?
-                """,
-                (project_id, session_id, now),
-            ).fetchall()
-            for lease in leases:
-                lease_expires_at = (
-                    utc_now() + timedelta(seconds=int(lease["ttl_seconds"]))
-                ).isoformat().replace("+00:00", "Z")
-                connection.execute(
-                    "UPDATE file_leases SET expires_at = ?, renewed_at = ? WHERE id = ?",
-                    (lease_expires_at, now, lease["id"]),
-                )
+            self._renew_session_leases(connection, project_id, session_id, now)
             row = connection.execute(
                 "SELECT * FROM agent_sessions WHERE id = ?", (session_id,)
             ).fetchone()
@@ -6176,9 +6200,9 @@ Attach a workspace to a host, creating the host row if it is new.
             # Empty syncs (cursor already current) skip the cursor UPDATE so
             # the sync still heartbeats without a second write transaction.
             with self.database.connect(write=True) as connection:
-                self._authenticate(connection, project_id, session_id, token or "")
+                syncing = self._authenticate(connection, project_id, session_id, token or "")
                 now = iso_now()
-                token_expires_at = (
+                token_expires_at = "" if syncing["token_expires_at"] == "" else (
                     utc_now()
                     + timedelta(seconds=self.settings.session_token_ttl_seconds)
                 ).isoformat().replace("+00:00", "Z")
@@ -6191,22 +6215,7 @@ Attach a workspace to a host, creating the host row if it is new.
                     """,
                     ("online", now, token_expires_at, session_id),
                 )
-                leases = connection.execute(
-                    """
-                    SELECT id, ttl_seconds FROM file_leases
-                    WHERE project_id = ? AND session_id = ? AND released_at IS NULL
-                      AND expires_at > ?
-                    """,
-                    (project_id, session_id, now),
-                ).fetchall()
-                for lease in leases:
-                    lease_expires_at = (
-                        utc_now() + timedelta(seconds=int(lease["ttl_seconds"]))
-                    ).isoformat().replace("+00:00", "Z")
-                    connection.execute(
-                        "UPDATE file_leases SET expires_at = ?, renewed_at = ? WHERE id = ?",
-                        (lease_expires_at, now, lease["id"]),
-                    )
+                self._renew_session_leases(connection, project_id, session_id, now)
                 stored_cursor = int(
                     connection.execute(
                         "SELECT last_read_cursor FROM agent_sessions WHERE id = ?",
@@ -12707,7 +12716,8 @@ Attach a workspace to a host, creating the host row if it is new.
         return stored or str(session_id)
 
     def _session_activity_rows(
-        self, connection: Any, project_id: str, *, limit: int | None = None
+        self, connection: Any, project_id: str, *, limit: int | None = None,
+        include_roster: bool = False,
     ) -> tuple[list[dict[str, Any]], int]:
         """Sessions for one Project with activity/unread counters attached.
 
@@ -12716,7 +12726,8 @@ Attach a workspace to a host, creating the host row if it is new.
         Session/event range join still materialized Sessions x unread events,
         including old Sessions beyond the page limit, and stalled presence
         polling after a busy Project accumulated history.
-        Returns ``(rows, total_sessions)`` so a truncated read can say so.
+        Returns ``(rows, total_sessions)``. With include_roster, extra member
+        representatives and open task owners follow the bounded public page.
         """
         total = int(
             connection.execute(
@@ -12737,7 +12748,38 @@ Attach a workspace to a host, creating the host row if it is new.
             ORDER BY a.created_at DESC, a.id DESC
         """
         params: list[Any] = [project_id, project_id]
-        if limit is not None:
+        if include_roster and limit is not None and total > limit:
+            # One activity aggregation and unread scan, even when an older
+            # member or the owner of ongoing work falls outside the page.
+            statement = """
+                WITH activity AS (
+                    SELECT actor_session_id, MAX(created_at) AS last_activity_at
+                    FROM events WHERE project_id = ? AND actor_session_id IS NOT NULL
+                    GROUP BY actor_session_id
+                ), ranked AS (
+                    SELECT a.id, activity.last_activity_at,
+                        ROW_NUMBER() OVER (ORDER BY a.created_at DESC, a.id DESC) AS page_rank,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY a.member_id
+                            ORDER BY COALESCE(activity.last_activity_at, '') DESC,
+                                     a.created_at DESC, a.id DESC
+                        ) AS member_rank
+                    FROM agent_sessions a
+                    LEFT JOIN activity ON activity.actor_session_id = a.id
+                    WHERE a.project_id = ?
+                )
+                SELECT a.*, ranked.last_activity_at
+                FROM ranked JOIN agent_sessions a ON a.id = ranked.id
+                WHERE ranked.page_rank <= ? OR (a.member_id IS NOT NULL AND (
+                    ranked.member_rank = 1 OR a.id IN (
+                        SELECT owner_session_id FROM tasks
+                        WHERE project_id = ? AND status NOT IN ('done', 'cancelled')
+                    )
+                ))
+                ORDER BY ranked.page_rank
+            """
+            params.extend([max(1, int(limit)), project_id])
+        elif limit is not None:
             params.append(max(1, int(limit)))
             statement += " LIMIT ?"
         rows = [dict(row) for row in connection.execute(statement, params).fetchall()]
@@ -12775,9 +12817,10 @@ Attach a workspace to a host, creating the host row if it is new.
             project = self._project_dict(self._require_project(connection, project_id))
             session_limit = int(getattr(self.settings, "snapshot_session_limit", 200))
             agent_rows, session_total = self._session_activity_rows(
-                connection, project_id, limit=session_limit
+                connection, project_id, limit=session_limit, include_roster=True
             )
-            agents = [self._agent_dict(row) for row in agent_rows]
+            roster_sessions = [self._agent_dict(row) for row in agent_rows]
+            agents = roster_sessions[:session_limit]
             tasks = self._tasks_with_relations(
                 connection,
                 connection.execute(
@@ -12999,7 +13042,7 @@ Attach a workspace to a host, creating the host row if it is new.
             }
             cursor = self.latest_cursor(connection, project_id)
             # 历史接入会话只保留前端渲染与名称查找所需的字段，完整记录
-            # 留在数据库；成员身份聚合（agent_identities）基于全量会话计算。
+            # 留在数据库；成员名单另补最新活动会话和未完任务的 owner。
             agents_payload = [
                 {
                     "id": agent["id"],
@@ -13091,7 +13134,7 @@ Attach a workspace to a host, creating the host row if it is new.
                 "project": project,
                 "members": members,
                 "agents": agents_payload,
-                "agent_identities": self._agent_identities(agents, tasks, members),
+                "agent_identities": self._agent_identities(roster_sessions, tasks, members),
                 "tasks": tasks,
                 "leases": leases,
                 "reports": reports,

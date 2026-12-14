@@ -157,6 +157,7 @@ async def test_local_http_onboards_three_projects_without_tokens(settings, tmp_p
                     await sessions[0].list_tools()
 
                 presence = app.state.http_presence_manager
+                assert all(presence._sessions[sid].lease_only for sid in bindings)
                 await stop_chat(projects[1]["name"])
                 assert set(bindings) <= presence._sessions.keys()
                 await sessions[0].call_tool("room_sync", {}, meta={"chatSessionId": "parallel"})
@@ -176,6 +177,22 @@ async def test_local_http_onboards_three_projects_without_tokens(settings, tmp_p
                 restored = _parse_tool(await sessions[0].call_tool("room_bootstrap", {"project_name": projects[0]["name"]}))
                 assert restored["result"]["connection"]["room_session"] == "restored"
                 assert restored["result"]["session"]["id"] == bindings[0]
+                # Concurrent reads on this transport must not see the bootstrap
+                # preparation window as an expired Room Session.
+                calls = await asyncio.gather(
+                    sessions[0].call_tool("room_bootstrap", {"project_name": projects[0]["name"]}),
+                    sessions[0].call_tool("room_sync", {}),
+                    sessions[0].call_tool("room_bootstrap", {"project_name": projects[0]["name"]}),
+                )
+                again, sync, final = map(_parse_tool, calls)
+                assert sync["ok"], sync
+                assert sync["result"]["snapshot"]["agents"][0]["token_expires_at"] == ""
+                assert again["result"]["session"]["id"] == final["result"]["session"]["id"] == bindings[0]
+                assert presence._sessions[bindings[0]].lease_only
+                presence.unregister(bindings[0])
+                lease = _parse_tool(await sessions[0].call_tool("lease_acquire", {"path_pattern": "sample.txt"}))
+                assert lease["ok"], lease
+                assert presence._sessions[bindings[0]].lease_only
                 with service.database.connect() as db:
                     for session_id in bindings:
                         row = db.execute(

@@ -8,6 +8,7 @@
   --text: #1d1d1f;
   --text-muted: #515154;
   --primary: #0066cc;
+  --member-joined: #12834a;
   --primary-hover: #0055b3;
   --primary-soft: #edf5fd;
   --blue: #0066cc;
@@ -95,6 +96,7 @@
   --text: #f5f5f7;
   --text-muted: #a8a8ad;
   --primary: #70baff;
+  --member-joined: #56db94;
   --primary-hover: #9ad0ff;
   --primary-soft: #1a334d;
   --blue: #70baff;
@@ -697,15 +699,6 @@ body.is-resizing-panels {
   box-shadow: var(--shadow-sm);
 }
 
-.agent-item.is-disconnected {
-  opacity: 0.85;
-}
-
-.agent-item.is-disconnected:hover {
-  background: var(--surface);
-  opacity: 1;
-}
-
 .agent-avatar {
   width: 36px;
   height: 36px;
@@ -737,7 +730,7 @@ body.is-resizing-panels {
 
 .agent-item strong {
   font-size: var(--fs-sm);
-  padding-right: 60px;
+  padding-right: 76px;
 }
 
 .agent-copy .agent-task-summary {
@@ -817,21 +810,9 @@ body.is-resizing-panels {
   font-weight: var(--weight-medium);
 }
 
-.agent-presence.working {
-  color: var(--primary);
-  background: var(--primary-soft);
-  border-color: var(--primary-border);
-}
-
-.agent-presence.blocked,
-.agent-presence.offline {
-  color: var(--red);
-  background: var(--red-soft);
-  border-color: var(--red-border);
-}
-
-.agent-presence.disconnected {
-  color: var(--text-muted);
+.agent-presence .status-dot {
+  background: var(--member-joined);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--member-joined) 20%, transparent);
 }
 
 .workspace {

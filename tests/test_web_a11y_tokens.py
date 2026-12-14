@@ -22,7 +22,7 @@ def test_dialogs_name_their_headings_and_transport_choice_is_a_group():
     assert "本机 HTTP 直连" in markup
     stylesheet = (WEB_DIR / "app.css").read_text(encoding="utf-8")
     hover = stylesheet[
-        stylesheet.index(".agent-item:hover {") : stylesheet.index(".agent-item.is-disconnected")
+        stylesheet.index(".agent-item:hover {") : stylesheet.index(".agent-avatar {")
     ]
     assert "translateY" not in hover
 

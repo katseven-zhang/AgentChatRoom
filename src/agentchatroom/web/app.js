@@ -350,12 +350,6 @@ function formatRelativeTime(value) {
   return `${Math.floor(hours / 24)} 天前`;
 }
 
-function agentStatus(status) {
-  return {
-    connected: "已连接", disconnected: "未连接", online: "已连接", offline: "未连接", registered: "已接入",
-  }[status] || status;
-}
-
 function projectSource(project) {
   const source = project.project_source || (project.git_remote ? "git_remote" : "path");
   if (source === "git_local") return "Git（本地仓库）";
@@ -365,11 +359,6 @@ function projectSource(project) {
 
 function currentAgentRoster(agentIdentities) {
   return (agentIdentities || []).filter((agent) => agent.member_status !== "revoked");
-}
-
-function connectedAgentCount(agentIdentities) {
-  return currentAgentRoster(agentIdentities)
-    .filter((agent) => agent.connection_status === "connected").length;
 }
 
 function taskViewConfig() {
@@ -1204,6 +1193,7 @@ function stopPresenceRefresh() {
   state.presenceTimer = null;
 }
 
+// Only reconcile the full snapshot when the event stream is unavailable.
 function startPresenceRefresh() {
   stopPresenceRefresh();
   if (streamOnline) return;
@@ -1228,15 +1218,13 @@ async function refreshPresence() {
     renderAgents(agentIdentities);
     renderMetrics(agentIdentities, snapshot.tasks, snapshot.leases);
     renderLeases(snapshot.leases, snapshot.agents);
-    elements["chat-subtitle"].textContent = `${connectedAgentCount(agentIdentities)} 当前连接 / ${agentIdentities.length} 个 Agent`;
-    elements["chat-subtitle"].title = `${connectedAgentCount(agentIdentities)} 当前连接 / ${agentIdentities.length} 个 Agent / 累计 ${snapshot.agents.length} 次接入 · 游标 ${snapshot.cursor}`;
     if (JSON.stringify(snapshot.tasks || []) !== previousTasksJson) {
       renderTasks(snapshot.tasks);
       renderTaskIntakes();
       renderReviews(snapshot.tasks, snapshot.agents);
     }
   } catch (error) {
-    console.warn("Presence refresh failed", error);
+    console.warn("Snapshot refresh failed", error);
     setConnection("offline", "浏览器正在重连");
   } finally {
     state.presenceRefreshInFlight = false;
@@ -1260,6 +1248,8 @@ function renderForEvent(event) {
   const type = String(event?.event_type || "");
   const { agents, tasks, leases } = state.snapshot;
   const agentIdentities = currentAgentRoster(state.snapshot.agent_identities);
+  // Messages and work events also change the latest activity and task summary.
+  renderAgents(agentIdentities);
   if (type.startsWith("message.")) {
     renderEvents(agents, tasks);
     return;
@@ -1282,8 +1272,6 @@ function renderForEvent(event) {
     renderReviews(tasks, agents);
     renderMetrics(agentIdentities, tasks, leases);
     renderEvents(agents, tasks);
-    elements["chat-subtitle"].textContent = `${connectedAgentCount(agentIdentities)} 当前连接 / ${agentIdentities.length} 个 Agent`;
-    elements["chat-subtitle"].title = `${connectedAgentCount(agentIdentities)} 当前连接 / ${agentIdentities.length} 个 Agent / 累计 ${state.snapshot.agents.length} 次接入 · 游标 ${state.snapshot.cursor}`;
     return;
   }
   if (type.startsWith("lease.")) {
@@ -1293,12 +1281,9 @@ function renderForEvent(event) {
     return;
   }
   if (type.startsWith("agent.") || type.startsWith("credential.") || type.startsWith("member.")) {
-    renderAgents(agentIdentities);
     renderMetrics(agentIdentities, tasks, leases);
     renderEvents(agents, tasks);
     renderManagement();
-    elements["chat-subtitle"].textContent = `${connectedAgentCount(agentIdentities)} 当前连接 / ${agentIdentities.length} 个 Agent`;
-    elements["chat-subtitle"].title = `${connectedAgentCount(agentIdentities)} 当前连接 / ${agentIdentities.length} 个 Agent / 累计 ${state.snapshot.agents.length} 次接入 · 游标 ${state.snapshot.cursor}`;
     return;
   }
   renderAll();
@@ -1475,8 +1460,6 @@ function renderAll() {
   elements["room-path"].textContent = project.repository_path
     ? `工作区：${project.root_path} · 仓库：${project.repository_root || project.project_path}`
     : project.root_path;
-  elements["chat-subtitle"].textContent = `${connectedAgentCount(agentIdentities)} 当前连接 / ${agentIdentities.length} 个 Agent`;
-  elements["chat-subtitle"].title = `${connectedAgentCount(agentIdentities)} 当前连接 / ${agentIdentities.length} 个 Agent / 累计 ${agents.length} 次接入 · 游标 ${state.snapshot.cursor}`;
   elements["onboarding"].classList.add("is-hidden");
   ["create-task-button", "archive-project-button", "project-settings-button", "export-audit-data-button", "connect-agent-button",
     "create-token-button", "refresh-audit-button", "audit-event-filter", "create-backup-button",
@@ -1492,8 +1475,7 @@ function renderAll() {
   renderManagement();
 }
 
-// 原生 title 提示框在元素被替换的瞬间销毁；presence 轮询每 2 秒全量重建
-// 列表会让悬停提示不稳定。内容未变化时跳过 innerHTML 赋值，DOM 保持不动。
+// 保留未变化的节点，避免刷新快照时销毁悬停提示。
 function setInnerHtmlIfChanged(element, html) {
   if (element.innerHTML !== html) element.innerHTML = html;
 }
@@ -1501,21 +1483,9 @@ function setInnerHtmlIfChanged(element, html) {
 function renderAgents(agents) {
   const roster = currentAgentRoster(agents);
   elements["agent-count"].textContent = roster.length;
-  const ordered = [...roster].sort((left, right) => {
-    const leftDisconnected = left.connection_status === "disconnected" ? 1 : 0;
-    const rightDisconnected = right.connection_status === "disconnected" ? 1 : 0;
-    return leftDisconnected - rightDisconnected;
-  });
-  const agentListHtml = ordered.length
-    ? ordered.map((agent) => {
-      const connected = agent.connection_status === "connected";
-      const heartbeat = formatRelativeTime(agent.last_heartbeat);
+  const agentListHtml = roster.length
+    ? roster.map((agent) => {
       const activity = formatRelativeTime(agent.last_activity_at);
-      const connectionSummary = connected
-        ? `当前已连接 · 累计接入 ${agent.session_count} 次`
-        : `已接入 · 未连接 · 累计接入 ${agent.session_count} 次`;
-      const presenceStatus = connected ? "online" : "offline";
-      const presenceLabel = connected ? "已连接" : "未连接";
       const currentTask = (state.snapshot?.tasks || []).find((task) => task.id === agent.current_task_id);
       const taskSummary = currentTask
         ? `任务：${agent.current_task_title} · ${taskPhaseLabel(currentTask)}`
@@ -1525,16 +1495,17 @@ function renderAgents(agents) {
       // 统一模型标签：显示当前（最近活跃）Session 的模型；后端未上报
       // 或为占位 unknown 时明确显示 unknown，不猜测、不拼接历史模型。
       const modelLabel = String(agent.current_model || "").trim() || "unknown";
-      const details = `${agent.name}\n软件: ${agent.client}\n本次角色: ${agent.role}\n模型: ${modelLabel}\n${connectionSummary}\n${taskSummary}\n最后心跳: ${heartbeat}\n最后活动: ${activity}`;
+      const details = `${agent.name}\n软件: ${agent.client}\n本次角色: ${agent.role}\n模型: ${modelLabel}\n${taskSummary}\n最后活动: ${activity}`;
       return `
-      <div class="agent-item ${connected ? "" : "is-disconnected"}" title="${escapeHtml(details)}">
+      <div class="agent-item" title="${escapeHtml(details)}">
         <span class="agent-avatar ${avatarColorClass(agent.id)}">${escapeHtml(initials(agent.name))}</span>
         <span class="agent-copy">
           <strong>${escapeHtml(agent.name)}</strong>
           <small>模型 ${escapeHtml(modelLabel)}</small>
+          <small>最后活动 · ${escapeHtml(activity)}</small>
           <small class="agent-task-summary">${escapeHtml(taskSummary)}</small>
         </span>
-        <span class="agent-presence ${escapeHtml(presenceStatus)}"><span class="status-dot ${escapeHtml(presenceStatus)}"></span>${escapeHtml(presenceLabel)}</span>
+        <span class="agent-presence"><span class="status-dot"></span>已加入</span>
       </div>`;
     }).join("")
     : '<div class="empty-state">等待 Agent 通过 MCP 或 CLI 加入</div>';
@@ -1620,6 +1591,8 @@ function renderRecentActivity() {
 
 function renderMetrics(agents, tasks, leases) {
   const roster = currentAgentRoster(agents);
+  elements["chat-subtitle"].textContent = `${roster.length} 个成员`;
+  elements["chat-subtitle"].title = `游标 ${state.snapshot.cursor}`;
   elements["metric-agents"].textContent = roster.length;
   elements["metric-active"].textContent = tasks.filter(taskNotFinished).length;
   elements["metric-leases"].textContent = leases.length;
@@ -3829,22 +3802,17 @@ elements["task-assign-form"].addEventListener("submit", async (event) => {
   event.preventDefault();
   const task = state.snapshot?.tasks.find((item) => item.id === state.editingTaskId);
   if (!task || !state.projectId) return;
-  const selected = elements["task-assign-agent"].value.split(":");
-  const targetKind = selected[0];
-  const targetValue = selected.slice(1).join(":");
+  const targetValue = elements["task-assign-agent"].value;
   if (!targetValue) {
     showToast("请选择目标 Agent", "error");
     return;
   }
-  const targetFields = targetKind === "member"
-    ? { assigned_to_member_id: targetValue }
-    : { assigned_to_session_id: targetValue };
   elements["task-assign-submit"].disabled = true;
   try {
     await api(`/api/v1/projects/${state.projectId}/tasks/${task.id}/assignments`, {
       method: "POST",
       body: JSON.stringify({
-        ...targetFields,
+        assigned_to_member_id: targetValue,
         target_role: "",
         required_capability: "",
         note: elements["task-assign-note"].value.trim(),
@@ -4207,15 +4175,14 @@ async function refreshTaskIntakeTargets() {
   state.taskIntakeTargets = result.targets || [];
   const options = state.taskIntakeTargets
     .map((target) => {
-      const connection = target.connection_status === "connected" ? "已连接" : "未连接";
-      return `<option value="${escapeHtml(target.member_id)}">${escapeHtml(target.name)} · ${escapeHtml(target.client || target.software_key || "Agent")} · ${connection}</option>`;
+      return `<option value="${escapeHtml(target.member_id)}">${escapeHtml(target.name)} · ${escapeHtml(target.client || target.software_key || "Agent")}</option>`;
     });
   elements["task-target-agent-input"].innerHTML = options.length
     ? '<option value="">请选择受理 Agent</option>' + options.join("")
     : '<option value="">暂无已接入且未吊销的 Agent</option>';
   elements["task-target-agent-input"].disabled = !options.length;
   elements["task-target-agent-empty"].textContent = options.length
-    ? "可选择所有已接入且未吊销的 Agent；当前未连接的 Agent 会在重新接入后受理任务。"
+    ? "可选择所有已接入且未吊销的 Agent。启动并同步 Room 后即可受理。"
     : "当前没有已接入且未吊销的 Agent。";
   elements["task-target-agent-empty"].classList.toggle("is-hidden", false);
   elements["task-intake-submit"].disabled = !options.length;
@@ -4250,30 +4217,21 @@ function sessionName(sessionId) {
   return session?.name || shortId(sessionId);
 }
 
-function assignmentTargetOffline(assignment) {
-  if (assignment.status !== "pending" || !assignment.assigned_to_session_id) return false;
-  const session = (state.snapshot?.agents || []).find((agent) => agent.id === assignment.assigned_to_session_id);
-  return Boolean(session && session.status === "offline");
-}
-
 function renderTaskAssignments(task) {
   const assignments = task.assignments || [];
   elements["task-assignment-list"].innerHTML = assignments.length
     ? assignments.slice().reverse().map((assignment) => {
-      const target = assignment.assigned_to_session_id
+      const member = state.members?.find((item) => item.id === assignment.assigned_to_member_id);
+      const target = member?.name || (assignment.assigned_to_session_id
         ? sessionName(assignment.assigned_to_session_id)
         : assignment.target_role
           ? `角色 ${assignment.target_role}`
-          : `能力 ${assignment.required_capability}`;
-      const delayedNotice = assignmentTargetOffline(assignment)
-        ? `<p class="secondary-text">目标 Agent 当前离线；重新接入后可受理该指派。</p>`
-        : "";
+          : `能力 ${assignment.required_capability}`);
       return `<article class="management-item">
         <div>
           <h4>${escapeHtml(target)} <span class="status-badge ${escapeHtml(assignment.status)}">${escapeHtml(assignmentStatus(assignment))}</span></h4>
           <p>${assignment.note ? escapeHtml(assignment.note) : "未填写说明"}${assignment.response_note ? ` · 回复：${escapeHtml(assignment.response_note)}` : ""}</p>
           ${assignment.status === "pending" ? '<p class="secondary-text">等待目标 Agent 确认；确认后才会产生任务认领事实。</p>' : ""}
-          ${delayedNotice}
         </div>
         <span class="secondary-text">${escapeHtml(formatTime(assignment.created_at))}</span>
       </article>`;
@@ -4575,19 +4533,14 @@ async function openTaskAssignmentDialog() {
   const task = state.snapshot?.tasks.find((item) => item.id === state.editingTaskId);
   if (!task || !state.projectId) return;
   await refreshTaskIntakeTargets();
-  // 候选来自持久化的非吊销成员：在线成员用当前 Session 立即派发，
-  // 离线成员用持久身份登记延迟指派，重新接入后可受理。
   const options = state.taskIntakeTargets.map((target) => {
-    const liveSession = (target.active_session_ids || [])[0];
-    const connection = liveSession ? "已连接" : "已接入 · 当前离线";
-    const value = liveSession ? `session:${liveSession}` : `member:${target.member_id}`;
-    return `<option value="${escapeHtml(value)}">${escapeHtml(target.name)} · ${escapeHtml(target.client || target.software_key || "Agent")} · ${connection}</option>`;
+    return `<option value="${escapeHtml(target.member_id)}">${escapeHtml(target.name)} · ${escapeHtml(target.client || target.software_key || "Agent")}</option>`;
   });
   elements["task-assign-title"].textContent = `指定/改派：任务 #${task.task_number}`;
   elements["task-assign-agent"].innerHTML = options.length ? '<option value="">请选择目标 Agent</option>' + options.join("") : '<option value="">暂无已接入的 Agent</option>';
   elements["task-assign-agent"].disabled = !options.length;
   elements["task-assign-agent-empty"].textContent = options.length
-    ? "在线 Agent 立即派发；标注「已接入 · 当前离线」的 Agent 会在重新接入后受理该指派。"
+    ? "指派给 Room 成员。Agent 同步后可确认受理，指派不会自动启动 Agent。"
     : "当前没有已接入且未吊销的 Agent。";
   elements["task-assign-submit"].disabled = !options.length;
   elements["task-assign-note"].value = "";
