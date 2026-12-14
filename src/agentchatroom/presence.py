@@ -162,6 +162,13 @@ class LocalPresenceManager:
         with self._lock:
             self._sessions.pop(session_id, None)
 
+    def unregister_transport(self, transport_key: str) -> None:
+        """Pause keepalive without closing the Room Session or releasing leases."""
+        with self._lock:
+            for session in list(self._sessions.values()):
+                if session.transport_key == transport_key:
+                    self._sessions.pop(session.session_id, None)
+
     def heartbeat_once(self) -> None:
         if self.availability_check is not None:
             try:

@@ -554,6 +554,8 @@ Web「接入 Agent」向导只提供 **HTTP 直连**。首次配置直接签发�
 
 #### 本机 HTTP 按项目名接入
 
+本机 HTTP MCP 按连接跟踪工具调用携带的 `_meta.chatSessionId`。收到 Trae 的 `notifications/trae/session_stop` 时，只有该连接中已匹配的最后一个对话停止，才暂停对应的后台心跳。在线状态与文件租约按原有期限自然到期，任务归属保留。重新 bootstrap 或成功同步后恢复保活。缺少对话关联时，仍按连接断开和空闲回收处理。
+
 将 `[server].mcp_local_port` 设为与管理端口及远程端口不同的可用端口，再重启服务。默认值 `0` 关闭本机入口，环境变量 `AGENTCHATROOM_MCP_LOCAL_PORT` 优先于配置文件。入口固定监听 `127.0.0.1`，使用与主入口相同的 MCP 路径。Cloudflare Tunnel 的目标使用 `[remote].port` 指定的 OAuth 入口。
 
 在 Project 页面打开「接入 Agent」，选择接入场景并复制本机接入提示词。采用本机接入与远程 OAuth 的部署可将 \`[server].mcp_http_enabled\` 设为 \`false\`，使用专用的本机 HTTP 与远程 OAuth 端口。每个客户端在同一台电脑配置一次本机 MCP，沿用稳定的软件身份。后续每个工作区只需要在新对话调用 `room_bootstrap(project_name="已登记的 Project 名称")`。同名 Project 必须先在管理端消除歧义。服务端将会话绑定到该 Project 并采用其现存的本机根目录，客户端 roots 不参与本机入口的选择。能访问回环端口的本机进程可以选择任意已登记且根目录可用的 Project。浏览器来源由 MCP 的回环监听 Origin 校验处理。

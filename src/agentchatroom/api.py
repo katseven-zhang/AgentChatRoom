@@ -38,8 +38,11 @@ from .event_hub import CLOSED, TIMEOUT, ProjectEventHub
 from .integrations import build_mcp_integration
 from .integrations import build_issued_credential_prompt, build_mcp_integration
 from .local_mcp import LocalMcpConfigurator
+from .mcp_compat import ChatLifecycleAdapter
 from .runtime_log import tail_text_lines
 from .mcp_server import (
+    HTTP_TRANSPORT_KEY_PREFIX,
+    MCP_SESSION_ID_HEADER,
     adopt_transport_binding,
     configure_session_bindings,
     configure_transport_tombstones,
@@ -1452,6 +1455,14 @@ def create_app(
             local_http=True,
         )
         local_mcp_app = local_server.streamable_http_app()
+
+        def stop_chat_presence(request: Request) -> None:
+            transport_id = request.headers.get(MCP_SESSION_ID_HEADER)
+            if transport_id:
+                http_presence_manager.unregister_transport(HTTP_TRANSPORT_KEY_PREFIX + transport_id)
+
+        manager = local_server.session_manager
+        manager.app = ChatLifecycleAdapter(manager.app, stop_chat_presence)
 
     session_managers = [
         server.session_manager

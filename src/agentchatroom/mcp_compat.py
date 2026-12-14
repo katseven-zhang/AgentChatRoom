@@ -1,15 +1,62 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from functools import partial
 from typing import Any
 
 import anyio
+from mcp.types import JSONRPCNotification, JSONRPCRequest
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.fastmcp.tools import ToolManager
 
 from .errors import DomainError
 from .services import is_strict_int
+
+
+class _ChatStream(anyio.abc.ObjectReceiveStream):
+    """Track chats on one SDK connection. Other connections get the same broadcast."""
+
+    def __init__(self, stream, on_stop: Callable):
+        self.stream = stream
+        self.on_stop = on_stop
+        self.active_chats: set[str] = set()
+
+    async def receive(self):
+        while True:
+            item = await self.stream.receive()
+            if isinstance(item, Exception):
+                return item
+            rpc = item.message.root
+            if isinstance(rpc, JSONRPCRequest) and rpc.method == "tools/call":
+                meta = (rpc.params or {}).get("_meta")
+                chat = meta.get("chatSessionId") if isinstance(meta, dict) else None
+                if isinstance(chat, str) and chat:
+                    self.active_chats.add(chat)
+            if not isinstance(rpc, JSONRPCNotification) or rpc.method != "notifications/trae/session_stop":
+                return item
+            chat = (rpc.params or {}).get("chatSessionId")
+            if isinstance(chat, str) and chat in self.active_chats:
+                self.active_chats.remove(chat)
+                if not self.active_chats:
+                    self.on_stop(item.metadata.request_context)
+
+    async def aclose(self):
+        await self.stream.aclose()
+
+
+class ChatLifecycleAdapter:
+    """Handle client extensions after transport validation, before SDK schema parsing."""
+
+    def __init__(self, server, on_stop):
+        self.server = server
+        self.on_stop = on_stop
+
+    def create_initialization_options(self):
+        return self.server.create_initialization_options()
+
+    async def run(self, read_stream, write_stream, options, **kwargs):
+        await self.server.run(_ChatStream(read_stream, self.on_stop), write_stream, options, **kwargs)
 
 # A client that clears an optional argument sends "". These are the argument
 # kinds where "" has no valid literal meaning, so the argument is dropped and

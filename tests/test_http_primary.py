@@ -63,7 +63,7 @@ def _boot(service, *, key, name, client, **kwargs):
 
 
 @pytest.mark.asyncio
-async def test_local_http_onboards_three_projects_without_tokens(settings, tmp_path):
+async def test_local_http_onboards_three_projects_without_tokens(settings, tmp_path, caplog):
     with socket.create_server(("127.0.0.1", 0)) as public_socket, socket.create_server(
         ("127.0.0.1", 0)
     ) as local_socket:
@@ -118,14 +118,17 @@ async def test_local_http_onboards_three_projects_without_tokens(settings, tmp_p
                 assert "bearer_token_env_var" not in generated["profiles"]["codex"]["local_http_config_text"]
                 assert "Authorization" not in generated["profiles"]["generic"]["local_http_config_text"]
 
+                transports = []
+
                 async def connect():
-                    reader, writer, _ = await stack.enter_async_context(
+                    reader, writer, get_transport_id = await stack.enter_async_context(
                         streamable_http_client(f"{local_base}/mcp", http_client=http)
                     )
                     client = await stack.enter_async_context(
                         ClientSession(reader, writer, list_roots_callback=wrong_roots)
                     )
                     await client.initialize()
+                    transports.append(get_transport_id())
                     return client
 
                 sessions = [await connect() for _ in projects]
@@ -135,16 +138,41 @@ async def test_local_http_onboards_three_projects_without_tokens(settings, tmp_p
                 assert unregistered["error"]["code"] == "project_not_registered"
                 bindings = []
                 for client, project in zip(sessions, projects, strict=True):
-                    outcome = _parse_tool(await client.call_tool("room_bootstrap", {"project_name": project["name"]}))
+                    outcome = _parse_tool(await client.call_tool(
+                        "room_bootstrap", {"project_name": project["name"]},
+                        meta={"chatSessionId": project["name"]},
+                    ))
                     assert outcome["ok"], outcome
                     assert outcome["result"]["project"]["id"] == project["id"]
                     bindings.append(outcome["result"]["session"]["id"])
+
+                async def stop_chat(chat):
+                    response = await http.post(
+                        f"{local_base}/mcp",
+                        headers={**raw_headers, "Mcp-Session-Id": transports[0]},
+                        json={"jsonrpc": "2.0", "method": "notifications/trae/session_stop",
+                              "params": {"chatSessionId": chat}},
+                    )
+                    assert response.status_code == 202
+                    await sessions[0].list_tools()
+
+                presence = app.state.http_presence_manager
+                await stop_chat(projects[1]["name"])
+                assert set(bindings) <= presence._sessions.keys()
+                await sessions[0].call_tool("room_sync", {}, meta={"chatSessionId": "parallel"})
+                await stop_chat(projects[0]["name"])
+                assert bindings[0] in presence._sessions
+                await stop_chat("parallel")
+                assert bindings[0] not in presence._sessions
+                assert set(bindings[1:]) <= presence._sessions.keys()
+                assert "Failed to validate notification" not in caplog.text
 
                 switched = _parse_tool(await sessions[0].call_tool("room_bootstrap", {"project_name": projects[1]["name"]}))
                 assert switched["error"]["code"] == "project_session_rebind_forbidden"
                 wrong_project = _parse_tool(await sessions[0].call_tool("member_list", {"project_id": projects[1]["id"]}))
                 assert wrong_project["error"]["code"] == "runtime_context_mismatch"
                 assert _parse_tool(await sessions[0].call_tool("room_sync", {}))["ok"]
+                assert bindings[0] in presence._sessions
                 restored = _parse_tool(await sessions[0].call_tool("room_bootstrap", {"project_name": projects[0]["name"]}))
                 assert restored["result"]["connection"]["room_session"] == "restored"
                 assert restored["result"]["session"]["id"] == bindings[0]
