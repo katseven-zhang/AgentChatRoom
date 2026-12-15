@@ -3819,12 +3819,12 @@ dd {
 @media (max-width: 760px) {
   .topbar { gap: 8px; }
   .brand-block { gap: 8px; }
-  .brand-block h1, #add-project-button span { display: none; }
+  .brand-block h1, .add-project span { display: none; }
   .brand-mark { width: 32px; height: 32px; }
   .theme-select { max-width: 78px; padding-inline: 4px; }
   .topbar-actions > button { flex-shrink: 0; white-space: nowrap; }
   .topbar-actions { gap: 4px; }
-  #add-project-button { padding: 0; width: 36px; }
+  .topbar-actions .add-project { padding: 0; width: 36px; }
   .tab { padding-inline: 8px; }
   .workspace { container-type: normal; }
   .workspace-header h2 { font-size: var(--fs-xl); }
