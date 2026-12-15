@@ -22,6 +22,7 @@ const state = {
   taskEntry: "",
   taskSearch: "",
   messageDrafts: new Map(),
+  sendingProjects: new Set(),
   taskSort: { key: "", direction: "asc" },
   taskExpert: { execution: "", verification: "", integration: "", priority: "", owner: "", number: "" },
   eventFilter: "messages",
@@ -1481,8 +1482,9 @@ function renderAll() {
   elements["onboarding"].classList.add("is-hidden");
   ["create-task-button", "archive-project-button", "project-settings-button", "export-audit-data-button", "connect-agent-button",
     "create-token-button", "refresh-audit-button", "audit-event-filter", "create-backup-button",
-    "event-filter", "message-input", "send-message-button"]
+    "event-filter", "message-input"]
     .forEach((id) => { elements[id].disabled = false; });
+  elements["send-message-button"].disabled = state.sendingProjects.has(project.id);
   renderAgents(agentIdentities);
   renderMetrics(agentIdentities, tasks, leases);
   renderTasks(tasks);
@@ -3706,7 +3708,8 @@ elements["message-form"].addEventListener("submit", async (event) => {
   const draft = elements["message-input"].value;
   const body = draft.trim();
   const projectId = state.projectId;
-  if (!body || !projectId || projectId !== state.snapshot?.project.id || elements["send-message-button"].disabled) return;
+  if (!body || !projectId || projectId !== state.snapshot?.project.id || state.sendingProjects.has(projectId)) return;
+  state.sendingProjects.add(projectId);
   elements["send-message-button"].disabled = true;
   try {
     // #149：Web 端人工发送固定使用通用协议参数（公共频道、普通消息、
@@ -3730,7 +3733,10 @@ elements["message-form"].addEventListener("submit", async (event) => {
   } catch (error) {
     handleError(error);
   } finally {
-    if (projectId === state.projectId) elements["send-message-button"].disabled = false;
+    state.sendingProjects.delete(projectId);
+    if (projectId === state.projectId && state.snapshot?.project.id === projectId) {
+      elements["send-message-button"].disabled = false;
+    }
   }
 });
 
