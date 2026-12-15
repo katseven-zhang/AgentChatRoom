@@ -554,7 +554,7 @@ Web「接入 Agent」向导只提供 **HTTP 直连**。首次配置直接签发�
 
 #### 本机 HTTP 按项目名接入
 
-本机 HTTP MCP 按连接跟踪 `_meta.chatSessionId`。收到 Trae 的 `notifications/trae/session_stop` 时，只有该连接中已匹配的最后一个对话停止，才暂停对应的后台续租。文件租约按自身期限自然到期，成员与任务归属保留。重新 bootstrap 或成功同步后恢复维护。
+本机 HTTP MCP 按连接跟踪 `_meta.chatSessionId`。收到 Trae 的 `notifications/trae/session_stop` 时，只有该连接中已匹配的最后一个对话停止，才暂停对应的后台续租。文件租约按自身期限自然到期，成员与任务归属保留。最后一个对话已结束时，尚未关闭的 HTTP 连接不再使任务所有者永久在线；同一软件可在原有活动超时后显式接回未完任务。重新 bootstrap 或成功同步后恢复维护。
 
 将 `[server].mcp_local_port` 设为与管理端口及远程端口不同的可用端口，再重启服务。默认值 `0` 关闭本机入口，环境变量 `AGENTCHATROOM_MCP_LOCAL_PORT` 优先于配置文件。入口固定监听 `127.0.0.1`，使用与主入口相同的 MCP 路径。Cloudflare Tunnel 的目标使用 `[remote].port` 指定的 OAuth 入口。
 

@@ -356,6 +356,12 @@ class ServiceBoundToolManager(CompatibleToolManager):
                         forwarded,
                         get_runtime_binding(session_key),
                     )
+            local_transport = (
+                _local_sdk_transport(session_key[len(HTTP_TRANSPORT_KEY_PREFIX):])
+                if self.local_http and session_key.startswith(HTTP_TRANSPORT_KEY_PREFIX)
+                else None
+            )
+            stopped_chat = getattr(local_transport, "_agentchatroom_stopped_chat", None)
             result = await super().call_tool(
                 name,
                 forwarded,
@@ -366,6 +372,13 @@ class ServiceBoundToolManager(CompatibleToolManager):
             # direct tool calls. Decide lifecycle transitions on the same payload.
             payload = result[1] if isinstance(result, tuple) and len(result) == 2 else result
             succeeded = isinstance(payload, dict) and payload.get("ok") is True
+            # Do not let a tool already in flight when the chat stopped undo
+            # that stop. A later successful Room call can resume this transport.
+            if (
+                succeeded and name != "session_leave" and stopped_chat is not None
+                and getattr(local_transport, "_agentchatroom_stopped_chat", None) is stopped_chat
+            ):
+                local_transport._agentchatroom_stopped_chat = None
             if name == "room_bootstrap":
                 # Read the binding back from the shared registry rather than the
                 # ContextVar: a synchronous tool runs in a worker thread, so a
@@ -645,6 +658,20 @@ def transport_session_active(session_manager: Any, transport_session_id: str) ->
     )
 
 
+def _local_sdk_transport(transport_session_id: str) -> Any:
+    manager = _local_session_manager_ref() if _local_session_manager_ref else None
+    active = getattr(manager, "_server_instances", {})
+    return active.get(transport_session_id) if isinstance(active, dict) else None
+
+
+def note_local_chat_stopped(transport_session_id: str) -> None:
+    # The marker belongs to this SDK transport, not the persistent member or
+    # its Room binding. It disappears when the SDK releases the transport.
+    transport = _local_sdk_transport(transport_session_id)
+    if transport is not None:
+        transport._agentchatroom_stopped_chat = object()
+
+
 def configure_transport_tombstones(
     *,
     limit: int | None = None,
@@ -908,10 +935,15 @@ def session_transport_state(project_id: str, session_id: str) -> str:
             ):
                 if getattr(binding, "local_http", False) and _local_session_manager_ref:
                     manager = _local_session_manager_ref()
-                    if manager is not None and not transport_session_active(
-                        manager, key[len(HTTP_TRANSPORT_KEY_PREFIX):]
-                    ):
-                        continue
+                    if manager is not None:
+                        transport_id = key[len(HTTP_TRANSPORT_KEY_PREFIX):]
+                        if not transport_session_active(manager, transport_id):
+                            continue
+                        transport = _local_sdk_transport(transport_id)
+                        if getattr(transport, "_agentchatroom_stopped_chat", None) is not None:
+                            # Let the owner's normal activity window expire.
+                            # The open HTTP stream no longer proves a chat is running.
+                            continue
                 return "alive"
         candidates = [
             (transport_id, binding)

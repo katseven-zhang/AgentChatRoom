@@ -50,6 +50,7 @@ from .mcp_server import (
     http_transport_binding_alive,
     lookup_transport_tombstone,
     note_client_terminated_transport,
+    note_local_chat_stopped,
     retain_transport_tombstone,
     session_transport_state,
     transport_session_active,
@@ -1459,6 +1460,7 @@ def create_app(
         def stop_chat_presence(request: Request) -> None:
             transport_id = request.headers.get(MCP_SESSION_ID_HEADER)
             if transport_id:
+                note_local_chat_stopped(transport_id)
                 http_presence_manager.unregister_transport(HTTP_TRANSPORT_KEY_PREFIX + transport_id)
 
         manager = local_server.session_manager

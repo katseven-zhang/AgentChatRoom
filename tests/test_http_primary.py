@@ -158,15 +158,48 @@ async def test_local_http_onboards_three_projects_without_tokens(settings, tmp_p
 
                 presence = app.state.http_presence_manager
                 assert all(presence._sessions[sid].lease_only for sid in bindings)
+                pid = projects[0]["id"]
+                created = _parse_tool(await sessions[0].call_tool(
+                    "task_create", {
+                        "title": "Resume after last chat stops",
+                        "acceptance_criteria": ["A new dialogue can resume after the old dialogue stops"],
+                    }, meta={"chatSessionId": projects[0]["name"]},
+                ))
+                assert created["ok"], created
+                task_id = created["result"]["task"]["id"]
+                claim = _parse_tool(await sessions[0].call_tool(
+                    "task_claim", {"task_id": task_id}, meta={"chatSessionId": projects[0]["name"]},
+                ))
+                assert claim["ok"], claim
                 await stop_chat(projects[1]["name"])
                 assert set(bindings) <= presence._sessions.keys()
                 await sessions[0].call_tool("room_sync", {}, meta={"chatSessionId": "parallel"})
                 await stop_chat(projects[0]["name"])
                 assert bindings[0] in presence._sessions
+                assert mcp_server.session_transport_state(pid, bindings[0]) == "alive"
                 await stop_chat("parallel")
                 assert bindings[0] not in presence._sessions
                 assert set(bindings[1:]) <= presence._sessions.keys()
                 assert "Failed to validate notification" not in caplog.text
+
+                from datetime import timedelta
+                from unittest.mock import patch
+                from agentchatroom import services
+
+                new_dialog = await connect()
+                newcomer = _parse_tool(await new_dialog.call_tool(
+                    "room_bootstrap", {"project_name": projects[0]["name"]}
+                ))
+                assert newcomer["ok"], newcomer
+                future = services.utc_now() + timedelta(seconds=service.settings.heartbeat_timeout_seconds + 5)
+                with patch.object(services, "utc_now", return_value=future):
+                    with service.database.connect() as db:
+                        assert service._owner_liveness(db, projects[1]["id"], bindings[1])["connected"]
+                    reclaim = _parse_tool(await new_dialog.call_tool(
+                        "task_claim", {"task_id": task_id, "reclaim": True}
+                    ))
+                assert reclaim["ok"], reclaim
+                assert reclaim["result"]["task"]["owner_session_id"] == newcomer["result"]["session"]["id"]
 
                 switched = _parse_tool(await sessions[0].call_tool("room_bootstrap", {"project_name": projects[1]["name"]}))
                 assert switched["error"]["code"] == "project_session_rebind_forbidden"
@@ -174,6 +207,7 @@ async def test_local_http_onboards_three_projects_without_tokens(settings, tmp_p
                 assert wrong_project["error"]["code"] == "runtime_context_mismatch"
                 assert _parse_tool(await sessions[0].call_tool("room_sync", {}))["ok"]
                 assert bindings[0] in presence._sessions
+                assert mcp_server.session_transport_state(pid, bindings[0]) == "alive"
                 restored = _parse_tool(await sessions[0].call_tool("room_bootstrap", {"project_name": projects[0]["name"]}))
                 assert restored["result"]["connection"]["room_session"] == "restored"
                 assert restored["result"]["session"]["id"] == bindings[0]
@@ -186,7 +220,11 @@ async def test_local_http_onboards_three_projects_without_tokens(settings, tmp_p
                 )
                 again, sync, final = map(_parse_tool, calls)
                 assert sync["ok"], sync
-                assert sync["result"]["snapshot"]["agents"][0]["token_expires_at"] == ""
+                with service.database.connect() as db:
+                    synced_session = db.execute(
+                        "SELECT token_expires_at FROM agent_sessions WHERE id=?", (bindings[0],)
+                    ).fetchone()
+                assert synced_session["token_expires_at"] == ""
                 assert again["result"]["session"]["id"] == final["result"]["session"]["id"] == bindings[0]
                 assert presence._sessions[bindings[0]].lease_only
                 presence.unregister(bindings[0])
