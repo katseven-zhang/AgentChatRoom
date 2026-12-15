@@ -332,6 +332,9 @@ def test_web_theme_text_contrast_is_readable():
     assert len(themes) == 2
     for theme in themes:
         colors = dict(re.findall(r'(--[\w-]+):\s*(#[\da-fA-F]{6});', theme))
+        for alias, name in re.findall(r'(--[\w-]+):\s*var\((--[\w-]+)\);', theme):
+            if name in colors:
+                colors[alias] = colors[name]
         pairs = [(text, bg) for text in ("--text", "--text-muted")
                  for bg in ("--bg", "--surface", "--surface-muted")]
         pairs += [("--on-accent", "--accent-fill"), ("--on-accent", "--accent-fill-hover")]
@@ -453,7 +456,7 @@ def test_web_bootstrap_and_phase_one_local_agent_hooks_are_complete():
     assert "function currentAgentRoster(agentIdentities)" in javascript
     assert "agent.member_status !== \"revoked\"" in javascript
     assert "currentAgentRoster(snapshot.agent_identities)" in javascript
-    assert "可选择所有已接入且未吊销的 Agent" in javascript
+    assert 'elements["task-target-agent-empty"].classList.toggle("is-hidden", options.length > 0)' in javascript
     assert "assigned_to_member_id: targetValue" in javascript
     assert "target.active_session_ids" not in javascript
     assert "connection_status" not in javascript
@@ -631,36 +634,27 @@ def test_web_management_grid_pagination_and_workspace_drawer():
     assert "compact-title" in javascript
 
 
-def test_web_modern_visual_enhancements_and_micro_interactions():
-    """#155：全站前端 UI 视觉与微交互深度美化重构（真·磨砂半透顶栏、双层环境光卡片、精致药丸状态胶囊与高质感调色板）。"""
+def test_web_tasks_and_room_are_primary_surfaces():
     stylesheet = (WEB_DIR / "app.css").read_text(encoding="utf-8")
-
-    # 顶栏与模态层真·半透磨砂玻璃与泛光。
-    assert "--topbar-bg" in stylesheet
-    assert "--modal-bg" in stylesheet
-    assert "--btn-glow" in stylesheet
-    assert "--card-glow" in stylesheet
-    assert "backdrop-filter: blur(16px);" in stylesheet
-    assert "backdrop-filter: blur(24px);" in stylesheet
-
-    # 主按钮环境微泛光与选项卡背景填充。
-    assert "box-shadow: var(--btn-glow);" in stylesheet
-    assert "color-mix(in srgb, var(--primary-soft) 50%, transparent);" in stylesheet
-
-    # 状态徽章药丸胶囊与 1px 细微边框。
-    assert ".status-badge," in stylesheet
-    assert "border-radius: 999px;" in stylesheet
+    markup = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    assert 'class="tab-panel is-active" id="panel-tasks"' in markup
+    assert 'id="tab-tasks" data-tab="tasks" aria-selected="true"' in markup
+    assert 'id="task-search"' in markup
+    for choice in ("projects", "split", "tasks", "room"):
+        assert f'data-pane-choice="{choice}"' in markup
+    assert '.app-shell[data-pane="tasks"] .chat-panel' in stylesheet
+    assert '.app-shell[data-pane="room"] .workspace' in stylesheet
 
 
 def test_web_master_grade_ui_modernization():
-    """#156：前端 UI 质的飞跃现代化重构（分段控制器药丸选项卡、独立指标悬浮微卡片阵列、终端代码胶囊路径、浮动式集成输入区与状态呼吸光环）。"""
+    """Active tabs, metrics, paths, composer focus and static connection state."""
     stylesheet = (WEB_DIR / "app.css").read_text(encoding="utf-8")
 
-    # 1. 分段控制器药丸风格选项卡（Segmented Control）
+    # 1. 当前页下划线
     assert "display: inline-flex;" in stylesheet
     assert "border-radius: var(--radius-lg);" in stylesheet
     assert ".tab.is-active {" in stylesheet
-    assert "box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08)" in stylesheet
+    assert "border-bottom: 2px solid currentColor" in stylesheet
 
     # 2. 独立指标悬浮微卡片阵列（Metric Stat Cards）
     assert "grid-template-columns: repeat(4, minmax(0, 1fr));" in stylesheet
@@ -677,30 +671,13 @@ def test_web_master_grade_ui_modernization():
     assert ".composer textarea:focus {" in stylesheet
     assert "box-shadow: 0 0 0 3px var(--focus-ring)" in stylesheet
 
-    # 5. 呼吸光环与多层光晕（Breathing Pulse & Double Rings）
-    assert "animation: pulse-dot 2.4s var(--ease) infinite;" in stylesheet
+    assert "animation: pulse-dot 2.4s" not in stylesheet
     assert ".agent-avatar {" in stylesheet
 
 
-def test_web_modern_tech_indigo_palette_and_smart_refresh():
-    """#157/#159：告别绿油油与高饱和紫色视疲劳，重构为舒适护眼、极致典雅的 macOS HIG 与 OpenAI Codex 配色体系（Apple System Blue & System Gray）。"""
-    stylesheet = (WEB_DIR / "app.css").read_text(encoding="utf-8")
+def test_web_smart_refresh():
     javascript = (WEB_DIR / "app.js").read_text(encoding="utf-8")
     markup = (WEB_DIR / "index.html").read_text(encoding="utf-8")
-
-    # 1. 彻底告别 #176b57 森林绿与高饱和刺眼紫色，升级为 Apple System Blue & System Gray
-    assert "#176b57" not in stylesheet
-    assert "#4338ca" not in stylesheet
-    assert "--bg: #f5f5f7;" in stylesheet
-    assert "--primary: #0066cc;" in stylesheet
-    assert "--primary-soft: #edf5fd;" in stylesheet
-    assert "--accent-fill: #0071e3;" in stylesheet
-
-    # 2. 暗色主题采用 macOS Dark 护眼灰与 Apple System Blue
-    assert "--bg: #1c1c1e;" in stylesheet
-    assert "--surface: #2c2c2e;" in stylesheet
-    assert "--primary: #70baff;" in stylesheet
-    assert "--accent-fill: #0071e3;" in stylesheet
 
     # 3. 顶栏刷新按钮支持在无项目或按住 Ctrl/Shift 时全量重新加载页面
     assert "event.ctrlKey || event.shiftKey || !state.projectId" in javascript
@@ -793,8 +770,8 @@ def test_web_supports_human_reading_and_guided_interactions():
     assert "snapshot.agent_identities" in javascript
     assert "当前连接" not in javascript
     assert "${roster.length} 个成员" in javascript
-    assert 'app.css?v=1.0.0-central56' in markup
-    assert 'app.js?v=1.0.0-central57' in markup
+    assert 'app.css?v=1.0.0-central58' in markup
+    assert 'app.js?v=1.0.0-central58' in markup
     assert len(re.findall(r'<script\b[^>]*src="/assets/app\.js', markup)) == 1
     assert 'id="task-history-filter"' in markup
     assert "function loadTaskHistory(" in javascript
@@ -858,13 +835,13 @@ def test_web_supports_human_reading_and_guided_interactions():
     assert 'aria-label="管理"' in markup
     assert "服务端版本化投影" not in markup
     assert "查看服务状态，管理备份、项目文档和访问权限" in markup
-    assert "租约由 Agent 通过 MCP 申请与释放（会话关闭后自动失效）" in markup
+    assert 'title="租约由 Agent 通过 MCP 申请与释放，本页只读展示"' in markup
     assert ".event-id" in stylesheet
     assert ".scope-status" in stylesheet
     assert ".integration-chooser {\n  display: grid;\n  grid-template-columns: 1fr;" in stylesheet
     assert ".workspace-actions > button" in stylesheet
     assert "grid-template-columns: repeat(4, minmax(0, 1fr));" in stylesheet
-    assert "#connect-agent-button," in stylesheet
+    assert 'id="connect-agent-button"' in markup.split('id="project-tools"', 1)[1].split("</details>", 1)[0]
     assert ".agent-list {" in stylesheet
     assert "grid-template-columns: 1fr;" in stylesheet
 
@@ -982,7 +959,7 @@ def test_web_desktop_panels_are_resizable_readable_and_persistent():
     assert "setPointerCapture" in javascript
     assert 'addEventListener("dblclick"' in javascript
     assert 'event.key === "ArrowLeft"' in javascript
-    assert "--left-panel-default-width: 288px;" in stylesheet
+    assert "--left-panel-default-width: 256px;" in stylesheet
     assert "--right-panel-default-width: 480px;" in stylesheet
     assert "--workspace-min-width: 480px;" in stylesheet
     assert ".panel-resizer {" in stylesheet
@@ -1281,30 +1258,26 @@ def test_web_every_dialog_close_listener_uses_scoped_cleanup():
 
 
 def test_web_room_feed_hides_system_events_by_default_with_single_filter():
-    """Regression for task #45: the Room feed checkbox defaults to checked
-    and one shared filter function decides what is visible on first load,
-    live appends, manual refresh and project switches (all of them render
-    through renderEvents -> visibleFeedEvents)."""
+    """One selector covers messages, decisions and the full event feed."""
     javascript = (WEB_DIR / "app.js").read_text(encoding="utf-8")
     markup = (WEB_DIR / "index.html").read_text(encoding="utf-8")
 
-    # The checkbox exists, defaults to checked, and sits in the feed header.
-    assert 'id="event-hide-system" checked' in markup
-    assert "只看消息动态" in markup
-    assert "hideSystemFeedEvents: true" in javascript
+    assert 'id="event-hide-system"' not in markup
+    assert 'eventFilter: "messages"' in javascript
+    assert markup.split('id="event-filter"', 1)[1].split('<option', 1)[1].startswith(' value="messages"')
     # Rendering goes through the single shared filter entry point.
     assert "function visibleFeedEvents(events)" in javascript
     assert "let events = visibleFeedEvents([...state.events]);" in javascript
     # The old inline filter chain must be gone (single source of truth).
     assert 'if (state.eventFilter === "messages") events = events.filter' not in javascript
-    # The checkbox wiring rerenders the feed from the current snapshot.
+    # Filter changes rerender the current snapshot.
     listener = javascript[
-        javascript.index('elements["event-hide-system"].addEventListener') : javascript.index(
+        javascript.index('elements["event-filter"].addEventListener') : javascript.index(
             "});",
-            javascript.index('elements["event-hide-system"].addEventListener'),
+            javascript.index('elements["event-filter"].addEventListener'),
         )
     ]
-    assert "state.hideSystemFeedEvents = elements[\"event-hide-system\"].checked" in listener
+    assert 'state.eventFilter = elements["event-filter"].value' in listener
     assert "renderEvents(state.snapshot.agents, state.snapshot.tasks)" in listener
     # Display-layer only: no backend contract strings inside the filter.
     assert "api(" not in javascript[javascript.index("function visibleFeedEvents(events)"):javascript.index("function renderEvents(")]
@@ -1315,11 +1288,11 @@ def test_web_room_feed_hides_system_events_by_default_with_single_filter():
     output = subprocess.check_output(["node", str(harness)], text=True, encoding="utf-8")
     outcomes = json.loads(output)
     assert outcomes == {
-        "defaultCheckedHidesSystemEvents": True,
+        "defaultHidesSystemEvents": True,
         "messageKindsSurvive": True,
-        "uncheckShowsEverything": True,
-        "recheckRestoresImmediately": True,
-        "filterCombinesWithDropdown": True,
+        "allShowsEverything": True,
+        "messagesRestoreImmediately": True,
+        "decisionsAndBlockers": True,
     }
 
 
@@ -1328,7 +1301,7 @@ def tmp_path_feed_harness(javascript, start, end):
 
     harness = Path(tempfile.mkstemp(suffix=".js")[1])
     harness.write_text(
-        "const state = { hideSystemFeedEvents: true, eventFilter: 'all' };\n"
+        "const state = { eventFilter: 'messages' };\n"
         + javascript[start:end].replace("function renderEvents(agents, tasks) {", "function renderEventsUnused() {", 1)
         # renderEvents body references DOM elements; only visibleFeedEvents is exercised.
         .split("function renderEventsUnused() {")[0]
@@ -1347,24 +1320,20 @@ const samples = [
 ];
 const kinds = (events) => events.map((event) => event.id);
 const outcomes = {};
-// Default (checked): only ordinary messages, decisions and blockers survive.
-outcomes.defaultCheckedHidesSystemEvents =
+outcomes.defaultHidesSystemEvents =
   JSON.stringify(kinds(visibleFeedEvents(samples))) === JSON.stringify([1, 2, 3]);
 // The three allowed kinds are exactly the message.message/decision/blocker trio.
 outcomes.messageKindsSurvive = visibleFeedEvents(samples).every((event) =>
   ['message.message', 'message.decision', 'message.blocker'].includes(event.event_type));
-// Unchecking shows the full append-only feed, including joins and leases.
-state.hideSystemFeedEvents = false;
-outcomes.uncheckShowsEverything = kinds(visibleFeedEvents(samples)).length === samples.length;
-// Rechecking filters again immediately, without any reload.
-state.hideSystemFeedEvents = true;
-outcomes.recheckRestoresImmediately =
+state.eventFilter = 'all';
+outcomes.allShowsEverything = kinds(visibleFeedEvents(samples)).length === samples.length;
+state.eventFilter = 'messages';
+outcomes.messagesRestoreImmediately =
   JSON.stringify(kinds(visibleFeedEvents(samples))) === JSON.stringify([1, 2, 3]);
-// The dropdown filter composes with the checkbox instead of being replaced.
 state.eventFilter = 'decisions';
 const decisionsOnly = kinds(visibleFeedEvents(samples));
 state.eventFilter = 'all';
-outcomes.filterCombinesWithDropdown =
+outcomes.decisionsAndBlockers =
   JSON.stringify(decisionsOnly) === JSON.stringify([2, 3]);
 console.log(JSON.stringify(outcomes));
 """,
@@ -2092,6 +2061,18 @@ function getNavCounts() {
   if (counts[''] !== 2 || counts['claimable'] !== 2) {
     throw new Error('After event 2, claimable count must be 2, got ' + JSON.stringify(counts));
   }
+  const table = () => elements['task-table'].innerHTML;
+  if (table().indexOf('Second Task') >= table().indexOf('First Task')) throw new Error('Newest first');
+  for (const query of ['fIRst', '#1']) {
+    state.taskSearch = query;
+    renderTaskTable(state.snapshot.tasks);
+    if (!table().includes('First Task') || table().includes('Second Task')) throw new Error(query);
+  }
+  state.taskEntry = 'active';
+  renderTaskTable(state.snapshot.tasks);
+  if (table().includes('First Task')) throw new Error('Search ignored stage');
+  state.taskEntry = '';
+  state.taskSearch = '';
 
   // 4. task.claimed transition: Task 1 claimed (group: active)
   mockServerSnapshot.cursor = 21;
@@ -2478,7 +2459,7 @@ def test_web_css_keeps_desktop_three_columns_at_1280():
     assert "@media (max-width: 1264px)" in stylesheet
     assert "@media (max-width: 1280px)" not in stylesheet
     assert "@media (max-width: 1120px)" not in stylesheet
-    assert '"side work"' not in stylesheet
+    assert '"side left-resizer work right-resizer chat"' in stylesheet
     assert "minmax(180px, var(--left-panel-width))" in stylesheet
     assert "minmax(260px, var(--right-panel-width))" in stylesheet
     # Task #89: compressed workspace content scrolls horizontally instead of
@@ -3176,7 +3157,7 @@ def test_web_css_keeps_desktop_three_columns_at_1280():
     assert "@media (max-width: 1264px)" in stylesheet
     assert "@media (max-width: 1280px)" not in stylesheet
     assert "@media (max-width: 1120px)" not in stylesheet
-    assert '"side work"' not in stylesheet
+    assert '"side left-resizer work right-resizer chat"' in stylesheet
     assert "minmax(180px, var(--left-panel-width))" in stylesheet
     assert "minmax(260px, var(--right-panel-width))" in stylesheet
     # Task #89: compressed workspace content scrolls horizontally instead of

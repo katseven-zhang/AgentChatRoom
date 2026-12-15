@@ -490,6 +490,37 @@ def test_gui_status_uses_full_width_row(
         window.destroy()
 
 
+def test_gui_theme_and_clear_preserve_service_and_readonly_log(
+    monkeypatch, settings, isolated_gui_instance_guard
+) -> None:
+    tk = require_tk_runtime()
+    import agentchatroom.gui as gui_module
+
+    windows = []
+    monkeypatch.setattr(gui_module, "load_settings", lambda _config: settings)
+    monkeypatch.setattr(gui_module, "create_tray_icon", lambda *args, **kwargs: None)
+    monkeypatch.setattr(tk.Tk, "mainloop", lambda self: windows.append(self))
+    boot_gui_or_skip(gui_module, tk)
+    window = windows[0]
+    try:
+        window.follow_log.set(False)
+        window.append_log("retained while paused")
+        original = window.log_view.cget("background")
+        window.dark_mode.set(True)
+        window.apply_theme()
+        assert window.log_view.cget("background") != original
+        assert "retained while paused" in window.log_view.get("1.0", "end")
+        window.clear_log()
+        assert not window.log_view.get("1.0", "end-1c")
+        assert window.log_view.cget("state") == "disabled"
+        window.append_log("after clear")
+        assert "after clear" in window.log_view.get("1.0", "end")
+        assert window.frontend_button.instate(["disabled"])
+        assert window.start_button.instate(["!disabled"])
+    finally:
+        window.destroy()
+
+
 def test_gui_login_checkbox_and_autostart_action(
     monkeypatch, settings, isolated_gui_instance_guard
 ) -> None:

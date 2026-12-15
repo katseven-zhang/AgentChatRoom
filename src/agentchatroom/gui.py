@@ -64,6 +64,21 @@ STOP_AND_CLOSE = "stop_and_close"
 KEEP_RUNNING = "keep_running"
 STAY = "stay"
 
+_CONSOLE_THEMES = {
+    "light": {
+        "bg": "#f7f8fb", "surface": "#ffffff", "text": "#202234",
+        "muted": "#60667a", "line": "#d9dce7", "soft": "#eeedff",
+        "accent": "#6054ca", "hover": "#5043b3", "success": "#12834a",
+        "on_accent": "#ffffff",
+    },
+    "dark": {
+        "bg": "#121319", "surface": "#1b1c24", "text": "#f2f3f8",
+        "muted": "#b2b7c9", "line": "#404353", "soft": "#2e2b51",
+        "accent": "#685bd2", "hover": "#7567dc", "success": "#56db94",
+        "on_accent": "#ffffff",
+    },
+}
+
 # Why a port cannot be bound, which decides whether waiting or changing the
 # port is the right advice: a listener answers a connect, a bare TIME_WAIT
 # reservation does not.
@@ -818,7 +833,7 @@ def run_gui(config_path: str | None = None, *, autostart: bool = False) -> None:
     os.environ.setdefault("AGENTCHATROOM_ACCESS_LOG", "0")
     try:
         import tkinter as tk
-        from tkinter import messagebox, scrolledtext, ttk
+        from tkinter import messagebox, ttk
     except ImportError as error:
         message = (
             "无法加载 tkinter 图形界面模块。请安装包含 tkinter 的 Python"
@@ -975,7 +990,7 @@ def run_gui(config_path: str | None = None, *, autostart: bool = False) -> None:
         def __init__(self) -> None:
             super().__init__()
             self.title(f"{settings.product_name} 控制台")
-            self.geometry("780x520")
+            self.geometry("760x490")
             self.minsize(620, 420)
             self.action_active = False
             self.pending_exit_after_stop = False
@@ -991,56 +1006,116 @@ def run_gui(config_path: str | None = None, *, autostart: bool = False) -> None:
             self.tray = None
             self.tray_hint_shown = False
 
-            top = ttk.Frame(self, padding=(10, 10, 10, 4))
-            top.pack(fill="x")
+            self.style = ttk.Style(self)
+            self.style.theme_use("clam")
+            self.dark_mode = tk.BooleanVar(self, value=False)
+            self.follow_log = tk.BooleanVar(self, value=True)
+            header = ttk.Frame(self, padding=(18, 12))
+            header.pack(fill="x")
+            ttk.Label(header, text=settings.product_name, style="Title.TLabel").pack(side="left")
+            self.frontend_button = ttk.Button(
+                header, text="打开 Room", command=self.on_frontend, style="Primary.TButton"
+            )
+            self.frontend_button.pack(side="right")
+            ttk.Checkbutton(
+                header, text="深色", variable=self.dark_mode, command=self.apply_theme
+            ).pack(side="right", padx=14)
+
+            top = ttk.Frame(self, padding=(16, 12))
+            top.pack(fill="x", padx=16)
+            self.status_label = ttk.Label(top, text="", style="Status.TLabel")
+            self.status_label.pack(fill="x", pady=(0, 10))
             controls = ttk.Frame(top)
             controls.pack(fill="x")
-            ttk.Label(controls, text="IP:").pack(side="left")
-            self.host_entry = ttk.Entry(controls, width=13, justify="center")
+            ttk.Label(controls, text="地址").pack(side="left")
+            self.host_entry = ttk.Entry(controls, width=16)
             self.host_entry.insert(0, settings.host)
             self.host_entry.pack(side="left", padx=(4, 8))
-            ttk.Label(controls, text="端口:").pack(side="left")
-            self.port_entry = ttk.Entry(controls, width=7, justify="center")
+            ttk.Label(controls, text="端口").pack(side="left")
+            self.port_entry = ttk.Entry(controls, width=6, justify="center")
             self.port_entry.insert(0, str(settings.port))
             self.port_entry.pack(side="left", padx=(4, 14))
-            self.start_button = ttk.Button(controls, text="启动服务", command=self.on_start)
-            self.start_button.pack(side="left", padx=(0, 6))
-            self.restart_button = ttk.Button(
-                controls, text="重启服务", command=self.on_restart
-            )
-            self.restart_button.pack(side="left", padx=(0, 6))
-            self.stop_button = ttk.Button(controls, text="停止服务", command=self.on_stop)
-            self.stop_button.pack(side="left", padx=(0, 6))
-            self.frontend_button = ttk.Button(
-                controls, text="打开前端", command=self.on_frontend
-            )
-            self.frontend_button.pack(side="left")
-            self.status_label = ttk.Label(top, text="")
-            self.status_label.pack(fill="x", anchor="w", pady=(6, 0))
+            self.start_button = ttk.Button(controls, text="启动", command=self.on_start)
+            self.restart_button = ttk.Button(controls, text="重启", command=self.on_restart)
+            self.stop_button = ttk.Button(controls, text="停止", command=self.on_stop)
+            for button in (self.stop_button, self.restart_button, self.start_button):
+                button.pack(side="right", padx=(6, 0))
             self.login_startup_var = tk.BooleanVar(value=False)
             self.login_startup_checkbox = ttk.Checkbutton(
                 top, text="开机启动", variable=self.login_startup_var,
                 command=self.on_login_startup_toggle,
             )
-            self.login_startup_checkbox.pack(anchor="w", pady=(4, 0))
+            self.login_startup_checkbox.pack(anchor="w", pady=(10, 0))
 
-            self.log_view = scrolledtext.ScrolledText(
-                self, height=20, state="disabled", wrap="word"
+            toolbar = ttk.Frame(self, style="Canvas.TFrame")
+            toolbar.pack(fill="x", padx=16, pady=(12, 6))
+            ttk.Label(toolbar, text="运行日志", style="Section.TLabel").pack(side="left")
+            ttk.Button(toolbar, text="清屏", command=self.clear_log).pack(side="right")
+            ttk.Checkbutton(
+                toolbar, text="跟随最新", variable=self.follow_log, style="Canvas.TCheckbutton",
+                command=lambda: self.log_view.see("end") if self.follow_log.get() else None,
+            ).pack(side="right", padx=12)
+            log = ttk.Frame(self)
+            log.pack(fill="both", expand=True, padx=16, pady=(0, 16))
+            scroll = ttk.Scrollbar(log)
+            scroll.pack(side="right", fill="y")
+            self.log_view = tk.Text(
+                log, height=8, width=1, state="disabled", wrap="word", borderwidth=0,
+                highlightthickness=0, padx=12, pady=10, spacing3=4, font="TkFixedFont",
+                yscrollcommand=scroll.set,
             )
-            self.log_view.pack(fill="both", expand=True, padx=10, pady=(6, 10))
+            scroll.configure(command=self.log_view.yview)
+            self.log_view.pack(fill="both", expand=True)
+            self.apply_theme()
+            self.update_idletasks()
+            self.minsize(max(620, top.winfo_reqwidth() + 32, header.winfo_reqwidth()), 420)
 
             self.protocol("WM_DELETE_WINDOW", self.on_close)
             self.bind("<Unmap>", self.on_unmap)
             self._refresh_login_startup()
-            self.append_log("数据目录已加载。")
             if startup_config_error is not None:
                 self.append_log(f"配置读取失败：{startup_config_error}；修复配置后可点击启动服务重试。")
-            self.append_log("就绪。点击「启动服务」开始；关闭或最小化窗口会收起到系统托盘。")
-            self.refresh_state()
             self.after(100, self.drain_events)
             self.after(2000, self.poll_state)
             if autostart:
                 self.after(250, self.start_after_login)
+
+        def apply_theme(self) -> None:
+            colors = _CONSOLE_THEMES["dark" if self.dark_mode.get() else "light"]
+            self.configure(background=colors["bg"])
+            style = self.style
+            style.configure(
+                ".", background=colors["surface"], foreground=colors["text"],
+                fieldbackground=colors["bg"], bordercolor=colors["line"],
+                lightcolor=colors["surface"], darkcolor=colors["surface"],
+                focuscolor=colors["accent"], font="TkDefaultFont",
+            )
+            style.configure("Canvas.TFrame", background=colors["bg"])
+            style.configure("Section.TLabel", background=colors["bg"], font="TkHeadingFont")
+            style.configure("Title.TLabel", font=("Segoe UI", 13, "bold"))
+            style.configure("TEntry", padding=6, insertcolor=colors["text"])
+            style.configure("TButton", width=0, padding=(12, 6))
+            style.map("TButton", background=[("active", colors["soft"])],
+                      foreground=[("disabled", colors["muted"])])
+            style.map("Primary.TButton",
+                      background=[("disabled", colors["bg"]), ("active", colors["hover"]),
+                                  ("!disabled", colors["accent"])],
+                      foreground=[("disabled", colors["muted"]), ("!disabled", colors["on_accent"])])
+            for name, surface in (("TCheckbutton", "surface"), ("Canvas.TCheckbutton", "bg")):
+                style.configure(name, background=colors[surface], indicatorbackground=colors["surface"])
+                style.map(name, background=[("active", colors[surface])],
+                          indicatorbackground=[("selected", colors["on_accent"])])
+            style.configure("Vertical.TScrollbar", troughcolor=colors["bg"], background=colors["line"])
+            self.log_view.configure(background=colors["surface"], foreground=colors["text"],
+                                    selectbackground=colors["accent"], selectforeground=colors["on_accent"])
+            self.log_view.tag_configure("time", foreground=colors["muted"])
+            self.colors = colors
+            self.refresh_state()
+
+        def clear_log(self) -> None:
+            self.log_view.configure(state="normal")
+            self.log_view.delete("1.0", "end")
+            self.log_view.configure(state="disabled")
 
         def append_log(self, text: str) -> None:
             clean = sanitize_gui_text(text)
@@ -1049,8 +1124,12 @@ def run_gui(config_path: str | None = None, *, autostart: bool = False) -> None:
             if not re.match(r"^\[\d{4}-\d{2}-\d{2} ", clean):
                 clean = f"[{datetime.now().astimezone():%Y-%m-%d %H:%M:%S}] {clean}"
             self.log_view.configure(state="normal")
-            self.log_view.insert("end", clean + "\n")
-            self.log_view.see("end")
+            timestamp, separator, body = clean.partition("] ")
+            if separator:
+                self.log_view.insert("end", timestamp + separator, "time")
+            self.log_view.insert("end", (body if separator else clean) + "\n")
+            if self.follow_log.get():
+                self.log_view.see("end")
             if int(self.log_view.index("end-1c").split(".")[0]) > 5000:
                 self.log_view.delete("1.0", "2000.0")
             self.log_view.configure(state="disabled")
@@ -1159,12 +1238,12 @@ def run_gui(config_path: str | None = None, *, autostart: bool = False) -> None:
                 )
                 address = f" {url}" if url else ""
                 self.status_label.configure(
-                    text=f"● 运行中{address} (pid {pid})", foreground="#1a7f37"
+                    text=f"● 运行中  {address}   ·   PID {pid}", foreground=self.colors["success"]
                 )
             else:
                 self.running_url = None
                 self.running_url_pid = None
-                self.status_label.configure(text="○ 已停止", foreground="#6b7280")
+                self.status_label.configure(text="○ 已停止", foreground=self.colors["muted"])
 
         def _safe_host(self) -> str:
             try:
@@ -1504,11 +1583,7 @@ def run_gui(config_path: str | None = None, *, autostart: bool = False) -> None:
         note=report_tray_note,
     )
     if window.tray is None and not tray_notes:
-        window.append_log(
-            "系统托盘不可用（需要 pystray 与 Pillow，可通过 pip install "
-            "\"agentchatroom[gui]\" 安装）：关闭窗口将按原来的方式询问，"
-            "最小化只到任务栏。"
-        )
+        window.append_log("托盘不可用，最小化到任务栏。")
     try:
         window.mainloop()
     finally:

@@ -20,10 +20,11 @@ const state = {
   streamHadError: false,
   busyCount: 0,
   taskEntry: "",
+  taskSearch: "",
+  messageDrafts: new Map(),
   taskSort: { key: "", direction: "asc" },
   taskExpert: { execution: "", verification: "", integration: "", priority: "", owner: "", number: "" },
-  eventFilter: "all",
-  hideSystemFeedEvents: true,
+  eventFilter: "messages",
   taskIntakeTargets: [],
   taskIntakes: [],
   editingTaskId: null,
@@ -43,7 +44,7 @@ const state = {
   runtime: null,
   expandedEvents: new Set(),
   collapsedGroups: new Set(),
-  lastRenderedEventId: 0,
+  lastRenderedEventId: null,
   taskHistory: null,
   focusEventId: 0,
 };
@@ -57,7 +58,7 @@ const elements = Object.fromEntries(
     "connect-agent-button", "logout-button",
     "metric-agents", "metric-active", "metric-leases",
     "metric-reviews", "active-task-list", "recent-event-list", "recent-activity-project",
-    "lease-list", "review-list", "chat-subtitle", "chat-stream", "event-filter", "event-hide-system",
+    "lease-list", "review-list", "chat-subtitle", "chat-stream", "event-filter", "task-search",
     "message-form", "message-input", "send-message-button", "onboarding", "new-message-notice",
     "project-dialog", "project-form", "project-name-input", "project-path-input",
     "project-folder-picker-button", "project-form-error",
@@ -65,7 +66,7 @@ const elements = Object.fromEntries(
     "settings-workspace-root", "settings-repository-inspect", "settings-repository-select",
     "settings-repository-input", "settings-repository-hint", "settings-repository-save", "settings-repository-error",
     "task-dialog", "task-form", "task-raw-description-input", "task-target-agent-input",
-    "task-target-agent-empty", "task-intake-submit", "task-intake-list", "task-table",
+    "task-target-agent-empty", "task-intake-submit", "task-intake-list", "task-table", "task-navigation",
     "task-sort-controls",
     "document-list",
     "task-edit-dialog", "task-detail-heading", "task-detail-contract", "task-timeline",
@@ -764,12 +765,16 @@ function rememberExpandedEvent(namespace, eventId) {
 
 function resetProjectFilters() {
   state.taskEntry = "";
+  state.taskSearch = "";
+  elements["task-search"].value = "";
   state.taskExpert = { execution: "", verification: "", integration: "", priority: "", owner: "", number: "" };
-  state.eventFilter = "all";
+  state.eventFilter = "messages";
+  state.lastRenderedEventId = null;
+  elements["new-message-notice"].classList.add("is-hidden");
   document.querySelectorAll("#task-navigation [data-task-entry]").forEach((item) => {
     item.classList.toggle("is-active", item.dataset.taskEntry === "");
   });
-  if (elements["event-filter"]) elements["event-filter"].value = "all";
+  if (elements["event-filter"]) elements["event-filter"].value = state.eventFilter;
 }
 
 function taskReleaseVisible(task) {
@@ -886,6 +891,7 @@ function showLoginDialog(notice) {
   closeEventSource();
   stopPresenceRefresh();
   state.authenticated = false;
+  state.messageDrafts.clear();
   state.projects = [];
   renderProjects();
   renderEmptyRoom();
@@ -1118,9 +1124,13 @@ async function selectProject(projectId) {
     ]);
     if (generation !== state.selectGeneration) return;
     if (snapshot?.project?.id && snapshot.project.id !== projectId) return;
+    if (state.snapshot?.project.id !== projectId) {
+      elements["message-input"].value = state.messageDrafts.get(projectId) || "";
+      document.querySelector(".workspace").scrollTop = 0;
+      resetProjectFilters();
+    }
     state.projectId = projectId;
     localStorage.setItem("agentchatroom.projectId", projectId);
-    resetProjectFilters();
     // 缓存虽已按项目分区，切项目仍要清空：离开的项目不该把正文长期留在内存里。
     state.documentContentCache = {};
     state.events = [];
@@ -1389,13 +1399,15 @@ function renderProjects() {
     return;
   }
   const groups = new Map();
+  const nameCounts = new Map();
   for (const project of state.projects) {
+    nameCounts.set(project.name, (nameCounts.get(project.name) || 0) + 1);
     const key = projectGroupKey(project);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(project);
   }
-  const showHeaders = groups.size > 1 || [...groups.values()].some((projects) => projects.length > 1);
   const projectListHtml = [...groups.entries()].map(([groupKey, projects]) => {
+    const showHeaders = projects.length > 1;
     const collapsed = showHeaders && state.collapsedGroups.has(groupKey);
     const items = collapsed ? "" : projects.map((project) => `
       <button class="project-item ${project.id === state.projectId ? "is-active" : ""}" data-project-id="${escapeHtml(project.id)}" type="button"
@@ -1403,8 +1415,8 @@ function renderProjects() {
         <span class="project-indicator"></span>
         <span class="project-copy">
           <strong>${escapeHtml(project.name)}</strong>
-          <small class="project-identity">${escapeHtml(shortId(project.id))} · ${escapeHtml(projectSource(project))}</small>
-          ${showHeaders ? "" : `<small>${escapeHtml(project.root_path)}</small>`}
+          ${nameCounts.get(project.name) > 1
+            ? `<small class="project-identity">${escapeHtml(shortId(project.id))} · ${escapeHtml(projectSource(project))}</small>` : ""}
         </span>
       </button>`).join("");
     const header = showHeaders ? `
@@ -1439,9 +1451,13 @@ function renderEmptyRoom() {
     "event-filter", "message-input", "send-message-button"]
     .forEach((id) => { elements[id].disabled = true; });
   elements["agent-count"].textContent = "0";
-  elements["agent-list"].innerHTML = '<div class="empty-state">Agent 完成「接入 Agent」并连接当前 Room 后，会显示在这里</div>';
-  elements["chat-stream"].innerHTML = '<div class="empty-state">Room 动态会实时显示在这里：Agent 加入、任务进展和消息按时间排列</div>';
-  elements["task-table"].innerHTML = '<div class="empty-state">还没有正式任务。点右上角「+ 新建任务」提交原始任务意图，等待 Agent 受理和定义。</div>';
+  elements["agent-list"].innerHTML = '<div class="empty-state">暂无成员</div>';
+  elements["chat-stream"].innerHTML = '<div class="empty-state">选择项目后查看消息</div>';
+  elements["task-table"].innerHTML = '<div class="empty-state">添加项目后即可创建任务</div>';
+  elements["task-intake-list"].replaceChildren();
+  elements["task-navigation"].replaceChildren();
+  elements["task-search"].disabled = true;
+  elements["message-input"].value = "";
   elements["token-list"].innerHTML = '<div class="empty-state">选择项目后管理 Agent Token</div>';
   elements["token-project-context"].textContent = "当前 Project：未选择";
   elements["member-list"].innerHTML = '<div class="empty-state">选择项目后管理项目成员</div>';
@@ -1460,6 +1476,8 @@ function renderAll() {
   elements["room-path"].textContent = project.repository_path
     ? `工作区：${project.root_path} · 仓库：${project.repository_root || project.project_path}`
     : project.root_path;
+  elements["room-path"].title = elements["room-path"].textContent;
+  elements["task-search"].disabled = false;
   elements["onboarding"].classList.add("is-hidden");
   ["create-task-button", "archive-project-button", "project-settings-button", "export-audit-data-button", "connect-agent-button",
     "create-token-button", "refresh-audit-button", "audit-event-filter", "create-backup-button",
@@ -1503,12 +1521,12 @@ function renderAgents(agents) {
           <strong>${escapeHtml(agent.name)}</strong>
           <small>模型 ${escapeHtml(modelLabel)}</small>
           <small>最后活动 · ${escapeHtml(activity)}</small>
-          <small class="agent-task-summary">${escapeHtml(taskSummary)}</small>
+          ${agent.current_task_id ? `<small class="agent-task-summary">${escapeHtml(taskSummary)}</small>` : ""}
         </span>
         <span class="agent-presence"><span class="status-dot"></span>已加入</span>
       </div>`;
     }).join("")
-    : '<div class="empty-state">等待 Agent 通过 MCP 或 CLI 加入</div>';
+    : '<div class="empty-state">暂无成员 · 在项目菜单接入 Agent</div>';
   setInnerHtmlIfChanged(elements["agent-list"], agentListHtml);
 }
 
@@ -1591,7 +1609,7 @@ function renderRecentActivity() {
 
 function renderMetrics(agents, tasks, leases) {
   const roster = currentAgentRoster(agents);
-  elements["chat-subtitle"].textContent = `${roster.length} 个成员`;
+  elements["chat-subtitle"].textContent = `${state.snapshot.project.name} · ${roster.length} 个成员`;
   elements["chat-subtitle"].title = `游标 ${state.snapshot.cursor}`;
   elements["metric-agents"].textContent = roster.length;
   elements["metric-active"].textContent = tasks.filter(taskNotFinished).length;
@@ -1709,7 +1727,7 @@ function renderTaskNavigation(tasks) {
   if (!container) return;
   const entries = taskNavigationEntries(tasks);
   container.innerHTML = entries.map((entry) => `
-    <button type="button" class="${entry.kind.startsWith("attention") ? "attention-entry" : entry.kind} ${state.taskEntry === entry.key ? "is-active" : ""}" data-task-entry="${escapeHtml(entry.key)}">
+    <button type="button" class="${entry.kind.startsWith("attention") ? "attention-entry" : entry.kind} ${entry.count ? "has-items" : ""} ${state.taskEntry === entry.key ? "is-active" : ""}" aria-pressed="${state.taskEntry === entry.key}" data-task-entry="${escapeHtml(entry.key)}">
       ${escapeHtml(entry.label)}<span class="entry-count">${entry.count}</span>
     </button>`).join("");
 }
@@ -1792,10 +1810,9 @@ function renderTaskSortControls() {
   const sort = state.taskSort || { key: "", direction: "asc" };
   const priActive = sort.key === "priority";
   const numActive = sort.key === "number";
-  const priLabel = priActive ? (sort.direction === "asc" ? "优先级 P0→P4 ↑" : "优先级 P4→P0 ↓") : "优先级 P0-P4";
-  const numLabel = numActive ? (sort.direction === "desc" ? "任务号 #N 降序 ↓" : "任务号 #N 升序 ↑") : "任务号 #N";
+  const priLabel = priActive ? (sort.direction === "asc" ? "优先级 ↑" : "优先级 ↓") : "优先级";
+  const numLabel = numActive ? (sort.direction === "desc" ? "编号 ↓" : "编号 ↑") : "编号";
   container.innerHTML = `
-    <span class="sort-caption secondary-text">排序:</span>
     <button type="button" class="sort-button ${priActive ? "is-active" : ""}" data-task-sort="priority" title="按优先级排序（点击切换升/降序）">${escapeHtml(priLabel)}</button>
     <button type="button" class="sort-button ${numActive ? "is-active" : ""}" data-task-sort="number" title="按任务号排序（点击切换升/降序）">${escapeHtml(numLabel)}</button>
     ${sort.key ? '<button type="button" class="secondary-button sort-reset-button" data-task-sort="reset" title="恢复默认排序">重置</button>' : ""}`;
@@ -1808,11 +1825,31 @@ function renderTasks(tasks) {
   renderTaskTable(tasks);
 }
 
+function taskOwnerLabel(task, names) {
+  if (task.owner_session_id) return names[task.owner_session_id] || shortId(task.owner_session_id);
+  return task.assignments?.some((assignment) => assignment.status === "pending")
+    ? "等待确认" : "未指派";
+}
+
+function taskOwnerNames() {
+  const names = Object.fromEntries((state.snapshot?.agents || []).map((agent) => [agent.id, agent.name]));
+  for (const member of state.snapshot?.agent_identities || []) {
+    for (const id of member.session_ids || []) names[id] = member.name;
+  }
+  return names;
+}
+
 function renderTaskTable(tasks) {
   const entry = taskNavigationEntries(tasks).find((item) => item.key === state.taskEntry) || { key: "" };
   const expert = state.taskExpert;
   const expertActive = Object.values(expert).some((value) => value !== "");
   let filtered = tasks.filter((task) => matchesEntry(task, entry));
+  const query = (state.taskSearch || "").trim().toLowerCase();
+  if (query) {
+    filtered = filtered.filter((task) => query.startsWith("#")
+      ? String(task.task_number) === query.slice(1)
+      : task.title.toLowerCase().includes(query) || String(task.task_number).includes(query));
+  }
   if (expertActive) {
     const exactPhase = expert.phase;
     filtered = filtered.filter((task) => {
@@ -1823,10 +1860,12 @@ function renderTaskTable(tasks) {
   }
   if (state.taskSort && state.taskSort.key) {
     filtered = applyTaskSort(filtered, state.taskSort);
+  } else if (!entry.key) {
+    filtered = applyTaskSort(filtered, { key: "number", direction: "desc" });
   } else {
     filtered = sortForEntry(filtered, entry);
   }
-  const names = Object.fromEntries((state.snapshot?.agents || []).map((agent) => [agent.id, agent.name]));
+  const names = taskOwnerNames();
   elements["task-table"].innerHTML = filtered.length
     ? filtered.map((task) => {
       const view = taskView(task);
@@ -1835,16 +1874,16 @@ function renderTaskTable(tasks) {
         <span class="task-number">#${task.task_number}</span>
         <div>
           <h3>${escapeHtml(task.title)}</h3>
-          <p>${escapeHtml(task.description || task.acceptance_criteria.join(" · ") || "尚未填写正式说明")}${task.current_step ? ` · 当前：${escapeHtml(task.current_step)}` : ""}${task.blocker_reason ? ` · 阻塞：${escapeHtml(task.blocker_reason)}` : ""}</p>
+          <p>${escapeHtml(task.blocker_reason || task.current_step || task.description || task.acceptance_criteria.join(" · "))}</p>
         </div>
         <div class="task-meta">
           <span class="priority p${task.priority}">P${task.priority}</span>
           ${taskViewBadgeHtml(view)}
-          <span class="secondary-text">${task.progress_percent}%${task.owner_session_id ? ` · ${escapeHtml(names[task.owner_session_id] || shortId(task.owner_session_id))}` : " · 尚未指定 Agent"}${task.depends_on?.length ? ` · 依赖 ${task.depends_on.length} 项` : ""}</span>
+          <span class="secondary-text">${escapeHtml(taskOwnerLabel(task, names))}${view.group === "active" ? ` · ${task.progress_percent}%` : ""}${task.depends_on?.length ? ` · 依赖 ${task.depends_on.length} 项` : ""}</span>
         </div>
       </button>`;
     }).join("")
-    : '<div class="empty-state">当前筛选下没有正式任务。新提交的原始意图会显示在下方，等待 Agent 受理和定义。</div>';
+    : `<div class="empty-state">${tasks.length ? "没有匹配的任务" : "暂无任务"}</div>`;
 }
 
 function intakeTargetName(intake) {
@@ -1901,14 +1940,11 @@ function renderTaskIntakes() {
         ${intake.note ? `<small>${escapeHtml(intake.note)}</small>` : ""}
         ${taskIntakeTaskReference(intake)}
       </article>`;
-  const heading = '<div class="task-intake-heading"><h3>待受理任务意图</h3><span class="secondary-text">正式标题、优先级、验收条件和依赖由 Agent 定义</span></div>';
+  const expanded = elements["task-intake-list"].querySelector?.("details")?.open;
   elements["task-intake-list"].innerHTML = [
-    heading,
-    active.length
-      ? active.map(renderItem).join("")
-      : '<div class="empty-state">当前没有待受理的任务意图。提交新意图后，目标 Agent 会在这里受理并补全正式任务合同。</div>',
+    active.length ? `<div class="task-intake-heading"><h3>待处理请求 · ${active.length}</h3></div>${active.map(renderItem).join("")}` : "",
     archived.length
-      ? `<details class="task-intake-archive"><summary>意图留档（${archived.length}）· 已定义 / 已拒绝 / 已取消</summary>${archived.map(renderItem).join("")}</details>`
+      ? `<details class="task-intake-archive"${expanded ? " open" : ""}><summary>历史请求（${archived.length}）</summary>${archived.map(renderItem).join("")}</details>`
       : "",
   ].join("");
 }
@@ -1928,7 +1964,7 @@ function renderLeases(leases, agents) {
         <p>${holder} · TTL ${lease.ttl_seconds}s · 到期 ${escapeHtml(formatTime(lease.expires_at))}${lease.renewed_at ? ` · 续于 ${escapeHtml(formatTime(lease.renewed_at))}` : ""}${lease.reason ? ` · ${escapeHtml(lease.reason)}` : ""}</p>
       </article>`;
     }).join("")
-    : '<div class="empty-state">当前没有活跃文件占用。Agent 编辑文件前会在这里声明路径范围，避免两个 Agent 同时改同一文件。</div>';
+    : '<div class="empty-state">暂无文件占用</div>';
 }
 
 function renderReviews(tasks, agents) {
@@ -2527,16 +2563,10 @@ function renderReportEvidence(taskId) {
 }
 
 function visibleFeedEvents(events) {
-  // Room 动态唯一的展示层过滤入口：首屏、实时追加、手动刷新与项目切换
-  // 都经由 renderEvents 走这里。只影响展示，不触碰 append-only 事件历史。
-  let filtered = events;
-  if (state.hideSystemFeedEvents) {
-    filtered = filtered.filter((event) =>
-      ["message.message", "message.decision", "message.blocker"].includes(event.event_type));
-  }
-  if (state.eventFilter === "messages") filtered = filtered.filter((event) => event.event_type.startsWith("message.") && event.payload?.body !== undefined);
-  if (state.eventFilter === "decisions") filtered = filtered.filter((event) => ["message.decision", "message.blocker"].includes(event.event_type));
-  return filtered;
+  if (state.eventFilter === "all") return events;
+  const kinds = ["message.decision", "message.blocker"];
+  if (state.eventFilter !== "decisions") kinds.push("message.message");
+  return events.filter((event) => kinds.includes(event.event_type));
 }
 
 function renderEvents(agents, tasks) {
@@ -2550,7 +2580,7 @@ function renderEvents(agents, tasks) {
   const wasAtBottom = streamVisible && distanceFromBottom < 40;
   const previousScrollTop = stream.scrollTop;
   const latestEventId = events.length ? events[events.length - 1].id : 0;
-  const hasNewEvents = latestEventId > state.lastRenderedEventId && state.lastRenderedEventId > 0;
+  const hasNewEvents = latestEventId > state.lastRenderedEventId && state.lastRenderedEventId !== null;
   stream.innerHTML = events.length
     ? events.map((event) => {
       const agent = agentMap[event.actor_session_id];
@@ -2564,9 +2594,13 @@ function renderEvents(agents, tasks) {
           <div class="event-content">
             <div class="event-meta"><span class="event-author"><strong>${escapeHtml(actorName)}</strong>${messageModelBadge(event)}${kind !== "message" ? ` <span class="type-badge ${escapeHtml(kind)}">${escapeHtml(messageKind(kind))}</span>` : ""}${event.payload?.priority <= 1 ? ` <span class="type-badge urgent">${event.payload.priority === 0 ? "紧急" : "高优先级"}</span>` : ""}</span><span class="event-stamp">${eventIdBadge(event.project_seq, event.id)}<time title="${escapeHtml(event.created_at)}">${escapeHtml(formatTime(event.created_at))}</time></span></div>
             ${renderMessageBodySafely(event.id, event.payload?.body || "")}
-            <p class="secondary-text">${escapeHtml(messageChannel(event.channel))}频道${event.payload?.requires_ack ? ` · 需要确认 · 已确认 ${ackCount}` : ""}${event.payload?.mentions?.length ? ` · @${escapeHtml(event.payload.mentions.join("、"))}` : ""}</p>
+            <p class="secondary-text">${[
+              event.channel && event.channel !== "public" && !(task && event.channel === "task") ? `${escapeHtml(messageChannel(event.channel))}频道` : "",
+              event.payload?.requires_ack ? `需要确认 · 已确认 ${ackCount}` : "",
+              event.payload?.mentions?.length ? `@${escapeHtml(event.payload.mentions.join("、"))}` : "",
+            ].filter(Boolean).join(" · ")}</p>
             ${event.payload?.files?.length ? `<p class="secondary-text">关联文件：${escapeHtml(event.payload.files.join("、"))}</p>` : ""}
-            ${task ? `<p class="secondary-text">关联任务：${escapeHtml(task.title)}</p>` : ""}
+            ${task ? `<button type="button" class="link-button related-task" data-task-id="${escapeHtml(task.id)}">#${task.task_number} · ${escapeHtml(task.title)}</button>` : ""}
           </div>
         </article>`;
       }
@@ -2575,11 +2609,11 @@ function renderEvents(agents, tasks) {
         : "";
       return `<div class="system-event">${eventIdBadge(event.project_seq, event.id)} <strong>${escapeHtml(actorName)}</strong> ${escapeHtml(eventLabel(event.event_type))}${task ? ` · ${escapeHtml(task.title)} · ${escapeHtml(taskPhaseLabel(task))}` : ""}${conflict} <span>· ${escapeHtml(formatTime(event.created_at))}</span></div>`;
     }).join("")
-    : '<div class="empty-state">当前筛选下没有动态</div>';
+    : '<div class="empty-state">暂无消息</div>';
   const notice = elements["new-message-notice"];
   if (!streamVisible) {
     if (hasNewEvents) notice.classList.remove("is-hidden");
-  } else if (wasAtBottom) {
+  } else if (wasAtBottom || !state.lastRenderedEventId) {
     stream.scrollTop = stream.scrollHeight;
     notice.classList.add("is-hidden");
   } else {
@@ -3025,10 +3059,18 @@ elements["project-list"].addEventListener("click", (event) => {
     return;
   }
   const button = event.target.closest("[data-project-id]");
-  if (button) withBusy(() => selectProject(button.dataset.projectId)).catch(handleError);
+  if (button) withBusy(async () => {
+    await selectProject(button.dataset.projectId);
+    if (compactLayout.matches) choosePane("tasks");
+  }).catch(handleError);
 });
 
 elements["chat-stream"].addEventListener("click", (event) => {
+  const related = event.target.closest(".related-task");
+  if (related) {
+    openTaskDetails(related.dataset.taskId).catch(handleError);
+    return;
+  }
   const expand = event.target.closest("[data-expand-event]");
   if (expand) {
     rememberExpandedEvent("feed", expand.dataset.expandEvent);
@@ -3055,8 +3097,14 @@ elements["new-message-notice"].addEventListener("click", () => {
   elements["new-message-notice"].classList.add("is-hidden");
 });
 
+elements["message-input"].addEventListener("input", (event) => {
+  if (!state.projectId) return;
+  if (event.target.value) state.messageDrafts.set(state.projectId, event.target.value);
+  else state.messageDrafts.delete(state.projectId);
+});
+
 elements["message-input"].addEventListener("keydown", (event) => {
-  if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+  if (!event.isComposing && (event.ctrlKey || event.metaKey) && event.key === "Enter") {
     event.preventDefault();
     elements["message-form"].requestSubmit();
   }
@@ -3228,6 +3276,42 @@ elements["member-list"].addEventListener("click", async (event) => {
   }
 });
 
+const compactLayout = window.matchMedia("(max-width: 1020px)");
+const paneBar = document.querySelector(".pane-switch");
+const projectTools = document.getElementById("project-tools");
+
+function choosePane(pane) {
+  const shell = elements["app-shell"];
+  const stream = elements["chat-stream"];
+  const hidden = !stream.clientHeight;
+  shell.dataset.pane = pane;
+  for (const button of paneBar.querySelectorAll("button")) {
+    button.setAttribute("aria-pressed", String(button.dataset.paneChoice === pane));
+  }
+  projectTools.open = false;
+  if (hidden && stream.clientHeight) {
+    stream.scrollTop = stream.scrollHeight;
+    elements["new-message-notice"].classList.add("is-hidden");
+  }
+}
+
+paneBar.addEventListener("click", (event) => {
+  const pane = event.target.closest("[data-pane-choice]")?.dataset.paneChoice;
+  if (!pane) return;
+  choosePane(pane);
+  if (pane === "tasks") activateTab(document.getElementById("tab-tasks"));
+});
+compactLayout.addEventListener("change", () => choosePane(compactLayout.matches ? "tasks" : "split"));
+document.addEventListener("click", (event) => {
+  if (!projectTools.contains(event.target) || event.target.closest("button")) projectTools.open = false;
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && projectTools.open) {
+    projectTools.open = false;
+    projectTools.querySelector("summary").focus();
+  }
+});
+
 function activateTab(button) {
   if (!button) return;
   document.querySelectorAll(".tab").forEach((item) => {
@@ -3261,6 +3345,11 @@ document.querySelector(".tabs").addEventListener("keydown", (event) => {
   event.preventDefault();
   tabs[nextIndex].focus();
   activateTab(tabs[nextIndex]);
+});
+
+elements["task-search"].addEventListener("input", (event) => {
+  state.taskSearch = event.target.value;
+  if (state.snapshot) renderTaskTable(state.snapshot.tasks);
 });
 
 document.getElementById("task-navigation").addEventListener("click", (event) => {
@@ -3371,11 +3460,7 @@ window.addEventListener("hashchange", () => {
 
 elements["event-filter"].addEventListener("change", () => {
   state.eventFilter = elements["event-filter"].value;
-  if (state.snapshot) renderEvents(state.snapshot.agents, state.snapshot.tasks);
-});
-
-elements["event-hide-system"].addEventListener("change", () => {
-  state.hideSystemFeedEvents = elements["event-hide-system"].checked;
+  state.lastRenderedEventId = null;
   if (state.snapshot) renderEvents(state.snapshot.agents, state.snapshot.tasks);
 });
 
@@ -3559,7 +3644,9 @@ elements["task-form"].addEventListener("submit", async (event) => {
     elements["task-dialog"].close();
     elements["task-form"].reset();
     await refreshTaskIntakeData();
-    showToast("任务意图已提交，等待 Agent 受理");
+    activateTab(document.getElementById("tab-tasks"));
+    document.querySelector(".workspace").scrollTop = 0;
+    showToast("已提交，等待受理");
   } catch (error) {
     handleError(error);
   } finally {
@@ -3616,13 +3703,15 @@ elements["permanent-delete-input"].addEventListener("change", () => {
 
 elements["message-form"].addEventListener("submit", async (event) => {
   event.preventDefault();
-  const body = elements["message-input"].value.trim();
-  if (!body || !state.projectId) return;
+  const draft = elements["message-input"].value;
+  const body = draft.trim();
+  const projectId = state.projectId;
+  if (!body || !projectId || projectId !== state.snapshot?.project.id || elements["send-message-button"].disabled) return;
   elements["send-message-button"].disabled = true;
   try {
     // #149：Web 端人工发送固定使用通用协议参数（公共频道、普通消息、
     // 普通优先级）；决策/阻塞/任务关联等由 Agent 经 MCP/CLI 发送。
-    await api(`/api/v1/projects/${state.projectId}/messages`, {
+    await api(`/api/v1/projects/${projectId}/messages`, {
       method: "POST",
       body: JSON.stringify({
         body,
@@ -3633,11 +3722,15 @@ elements["message-form"].addEventListener("submit", async (event) => {
         requires_ack: false,
       }),
     });
-    elements["message-input"].value = "";
+    if (state.messageDrafts.get(projectId) === draft) state.messageDrafts.delete(projectId);
+    if (projectId === state.projectId && elements["message-input"].value === draft) {
+      elements["message-input"].value = "";
+      elements["message-input"].focus();
+    }
   } catch (error) {
     handleError(error);
   } finally {
-    elements["send-message-button"].disabled = false;
+    if (projectId === state.projectId) elements["send-message-button"].disabled = false;
   }
 });
 
@@ -4181,10 +4274,8 @@ async function refreshTaskIntakeTargets() {
     ? '<option value="">请选择受理 Agent</option>' + options.join("")
     : '<option value="">暂无已接入且未吊销的 Agent</option>';
   elements["task-target-agent-input"].disabled = !options.length;
-  elements["task-target-agent-empty"].textContent = options.length
-    ? "可选择所有已接入且未吊销的 Agent。启动并同步 Room 后即可受理。"
-    : "当前没有已接入且未吊销的 Agent。";
-  elements["task-target-agent-empty"].classList.toggle("is-hidden", false);
+  elements["task-target-agent-empty"].textContent = "请先在项目菜单中接入 Agent。";
+  elements["task-target-agent-empty"].classList.toggle("is-hidden", options.length > 0);
   elements["task-intake-submit"].disabled = !options.length;
   return options.length > 0;
 }
@@ -4231,12 +4322,12 @@ function renderTaskAssignments(task) {
         <div>
           <h4>${escapeHtml(target)} <span class="status-badge ${escapeHtml(assignment.status)}">${escapeHtml(assignmentStatus(assignment))}</span></h4>
           <p>${assignment.note ? escapeHtml(assignment.note) : "未填写说明"}${assignment.response_note ? ` · 回复：${escapeHtml(assignment.response_note)}` : ""}</p>
-          ${assignment.status === "pending" ? '<p class="secondary-text">等待目标 Agent 确认；确认后才会产生任务认领事实。</p>' : ""}
+          ${assignment.status === "pending" ? '<p class="secondary-text">等待目标 Agent 确认</p>' : ""}
         </div>
         <span class="secondary-text">${escapeHtml(formatTime(assignment.created_at))}</span>
       </article>`;
     }).join("")
-    : '<div class="empty-state">尚未派发</div>';
+    : "";
 }
 
 function historyActorLabel(actor) {
@@ -4400,32 +4491,30 @@ function renderTaskContract(task) {
   const dependencies = task.dependency_details || [];
   const criteria = task.acceptance_criteria || [];
   const view = taskView(task);
-  const phaseSummary = [
-    `阶段：${viewLabel(view.phase)}`,
-    view.group !== view.phase ? `分组：${viewGroupLabel(view.group)}` : "",
-    view.needs_attention ? "已进入需要处理收件箱" : "",
-  ].filter(Boolean).join(" · ");
   const specReceipt = formatSpecReceipt(task.spec_receipt);
   elements["task-detail-heading"].textContent = `任务 #${task.task_number} · ${task.title}`;
   elements["task-detail-contract"].innerHTML = `
     <div class="task-contract-header">
-      <div><span class="task-number" title="内部 ID：${escapeHtml(task.id)}">任务 #${task.task_number}</span></div>
+      <div><strong title="内部 ID：${escapeHtml(task.id)}">${escapeHtml(taskOwnerLabel(task, taskOwnerNames()))}</strong></div>
       <div class="task-meta"><span class="priority p${task.priority}">P${task.priority}</span>${taskViewBadgeHtml(view)}</div>
     </div>
     <dl class="task-contract-grid">
-      <div><dt>当前阶段</dt><dd>${escapeHtml(phaseSummary)}</dd></div>
-      <div><dt>执行状态</dt><dd title="${escapeHtml(view.execution_status)}">${escapeHtml(executionFaceLabel(view.execution_status))}</dd></div>
-      <div><dt>验收状态</dt><dd title="${escapeHtml(view.verification_status)}">${escapeHtml(verificationFaceLabel(view.verification_status))}</dd></div>
-      <div><dt>集成状态</dt><dd title="${escapeHtml(view.integration_status)}">${escapeHtml(integrationFaceLabel(view.integration_status))}</dd></div>
-      <div><dt>完成度</dt><dd>${escapeHtml(`${task.progress_percent}%`)}</dd></div>
-      <div><dt>当前步骤</dt><dd>${escapeHtml(task.current_step || "暂无")}</dd></div>
-      <div><dt>下一步</dt><dd>${escapeHtml(task.next_step || "暂无")}</dd></div>
-      ${specReceipt ? `<div class="task-contract-wide"><dt>适用规范（认领时版本回执）</dt><dd>${escapeHtml(specReceipt)}</dd></div>` : ""}
       ${task.blocker_reason ? `<div class="task-contract-wide"><dt>阻塞原因</dt><dd>${escapeHtml(task.blocker_reason)}</dd></div>` : ""}
-      <div class="task-contract-wide"><dt>正式说明</dt><dd class="task-contract-description">${escapeHtml(task.description || "暂无正式说明")}</dd></div>
-      <div class="task-contract-wide"><dt>验收条件</dt><dd>${criteria.length ? `<ul class="readonly-list">${criteria.map((criterion) => `<li>${escapeHtml(criterion)}</li>`).join("")}</ul>` : "暂无验收条件"}</dd></div>
+      ${task.current_step ? `<div><dt>当前步骤</dt><dd>${escapeHtml(task.current_step)}</dd></div>` : ""}
+      ${task.next_step ? `<div><dt>下一步</dt><dd>${escapeHtml(task.next_step)}</dd></div>` : ""}
+      ${task.description ? `<div class="task-contract-wide"><dt>任务说明</dt><dd class="task-contract-description">${escapeHtml(task.description)}</dd></div>` : ""}
+      ${criteria.length ? `<div class="task-contract-wide"><dt>验收条件</dt><dd><ul class="readonly-list">${criteria.map((criterion) => `<li>${escapeHtml(criterion)}</li>`).join("")}</ul></dd></div>` : ""}
       ${dependencies.length ? `<div class="task-contract-wide task-dependencies"><dt>前置依赖</dt><dd><ul class="readonly-list">${dependencies.map((dependency) => `<li><span><strong>任务 #${dependency.task_number}</strong> · ${escapeHtml(dependency.title)} · ${escapeHtml(taskPhaseLabel(dependency))}</span><button type="button" class="link-button" data-related-task-id="${escapeHtml(dependency.id)}">查看</button></li>`).join("")}</ul></dd></div>` : ""}
-    </dl>`;
+    </dl>
+    <details class="task-status-details">
+      <summary>状态详情 · ${escapeHtml(`${task.progress_percent}%`)}</summary>
+      <dl class="task-contract-grid">
+        <div><dt>执行状态</dt><dd title="${escapeHtml(view.execution_status)}">${escapeHtml(executionFaceLabel(view.execution_status))}</dd></div>
+        <div><dt>验收状态</dt><dd title="${escapeHtml(view.verification_status)}">${escapeHtml(verificationFaceLabel(view.verification_status))}</dd></div>
+        <div><dt>集成状态</dt><dd title="${escapeHtml(view.integration_status)}">${escapeHtml(integrationFaceLabel(view.integration_status))}</dd></div>
+        ${specReceipt ? `<div class="task-contract-wide"><dt>适用规范（认领时版本回执）</dt><dd>${escapeHtml(specReceipt)}</dd></div>` : ""}
+      </dl>
+    </details>`;
 }
 
 async function openTaskDetails(taskId, options = {}) {
@@ -4702,6 +4791,7 @@ async function bootstrap() {
 
 initializeAppearance();
 initializePanelLayout();
+choosePane(compactLayout.matches ? "tasks" : "split");
 document.querySelectorAll(".tab").forEach((item) => {
   item.tabIndex = item.classList.contains("is-active") ? 0 : -1;
 });

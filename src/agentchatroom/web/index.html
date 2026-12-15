@@ -6,19 +6,24 @@
     <meta name="color-scheme" content="light">
     <title>AgentChatRoom</title>
     <link rel="icon" href="/assets/favicon.svg?v=1.0.0-central1" type="image/svg+xml">
-    <link rel="stylesheet" href="/assets/app.css?v=1.0.0-central56">
-    <script src="/assets/app.js?v=1.0.0-central57" defer></script>
+    <link rel="stylesheet" href="/assets/app.css?v=1.0.0-central58">
+    <script src="/assets/app.js?v=1.0.0-central58" defer></script>
   </head>
   <body>
-    <div class="app-shell" id="app-shell">
+    <div class="app-shell" id="app-shell" data-pane="split">
       <header class="topbar">
         <div class="brand-block">
-          <div class="brand-mark" aria-hidden="true">AC</div>
-          <div>
-            <h1 id="product-name">AgentChatRoom</h1>
-            <p>本地 Agent 协作中心</p>
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M4 4h16v13H9l-5 4z"/><path d="m8 10 3 3 5-6"/></svg>
           </div>
+          <h1 id="product-name">AgentChatRoom</h1>
         </div>
+        <nav class="pane-switch" aria-label="工作区布局">
+          <button type="button" data-pane-choice="projects" aria-pressed="false">项目</button>
+          <button type="button" data-pane-choice="split" aria-pressed="true">分栏</button>
+          <button type="button" data-pane-choice="tasks" aria-pressed="false">任务</button>
+          <button type="button" data-pane-choice="room" aria-pressed="false">Room</button>
+        </nav>
         <div class="topbar-actions">
           <select id="appearance-theme" class="theme-select" aria-label="界面主题" title="只影响当前浏览器或面板的显示">
             <option value="default">默认主题</option>
@@ -31,7 +36,7 @@
           </div>
           <button class="icon-button" id="refresh-button" type="button" title="刷新当前项目（点击刷新数据，Ctrl+点击 重新加载页面）" aria-label="刷新当前项目">↻</button>
           <button class="secondary-button is-hidden" id="logout-button" type="button">退出管理</button>
-          <button class="primary-button" id="add-project-button" type="button"><span aria-hidden="true">+</span> 添加项目</button>
+          <button class="secondary-button" id="add-project-button" type="button" aria-label="添加项目" title="添加项目">＋<span> 添加项目</span></button>
         </div>
       </header>
 
@@ -46,7 +51,7 @@
 
         <section class="sidebar-section agent-section">
           <div class="section-heading">
-            <h2>Agent</h2>
+            <h2>成员</h2>
             <span class="count" id="agent-count">0</span>
           </div>
           <div class="agent-list" id="agent-list"></div>
@@ -62,7 +67,7 @@
         aria-orientation="vertical"
         aria-valuemin="252"
         aria-valuemax="420"
-        aria-valuenow="288"
+        aria-valuenow="256"
         tabindex="0"
         title="拖动或使用方向键调整左侧栏宽度；双击恢复默认"
       ></div>
@@ -70,28 +75,32 @@
       <main class="workspace">
         <section class="workspace-header">
           <div>
-            <p class="context-label">当前项目</p>
             <h2 id="room-name">尚未添加项目</h2>
             <p class="room-path" id="room-path">添加本地项目后即可开始协作</p>
           </div>
           <div class="workspace-actions">
-            <button class="secondary-button" id="connect-agent-button" type="button" disabled>接入 Agent</button>
-            <button class="secondary-button" id="project-settings-button" type="button" disabled>项目设置</button>
-            <button class="secondary-button" id="system-settings-button" type="button">系统设置</button>
-            <button class="danger-button" id="archive-project-button" type="button" disabled>归档项目</button>
+            <details class="project-tools" id="project-tools">
+              <summary aria-label="项目操作与设置" title="项目操作与设置">•••</summary>
+              <div>
+                <button class="secondary-button" id="connect-agent-button" type="button" disabled>接入 Agent</button>
+                <button class="secondary-button" id="project-settings-button" type="button" disabled>项目设置</button>
+                <button class="secondary-button" id="system-settings-button" type="button">系统设置</button>
+                <button class="danger-button" id="archive-project-button" type="button" disabled>归档项目</button>
+              </div>
+            </details>
             <button class="primary-button" id="create-task-button" type="button" disabled><span aria-hidden="true">+</span> 新建任务</button>
           </div>
         </section>
 
         <nav class="tabs" role="tablist" aria-label="项目视图">
-          <button type="button" class="tab is-active" role="tab" id="tab-overview" data-tab="overview" aria-selected="true" aria-controls="panel-overview"><span class="tab-label">总览</span></button>
-          <button type="button" class="tab" role="tab" id="tab-tasks" data-tab="tasks" title="查看任务合同与协作过程" aria-label="任务" aria-selected="false" aria-controls="panel-tasks"><span class="tab-label">任务</span></button>
+          <button type="button" class="tab is-active" role="tab" id="tab-tasks" data-tab="tasks" aria-selected="true" aria-controls="panel-tasks"><span class="tab-label">任务</span></button>
+          <button type="button" class="tab" role="tab" id="tab-overview" data-tab="overview" aria-selected="false" aria-controls="panel-overview"><span class="tab-label">总览</span></button>
           <button type="button" class="tab" role="tab" id="tab-leases" data-tab="leases" title="租约由 Agent 通过 MCP 申请与释放，本页只读展示" aria-label="文件占用，只读视图" aria-selected="false" aria-controls="panel-leases"><span class="tab-label">文件占用</span></button>
           <button type="button" class="tab" role="tab" id="tab-reviews" data-tab="reviews" title="工作报告与验证结果由 Agent 通过 MCP 提交，本页只读展示" aria-label="验证，只读视图" aria-selected="false" aria-controls="panel-reviews"><span class="tab-label">验证</span></button>
           <button type="button" class="tab" role="tab" id="tab-management" data-tab="management" title="运行状态、备份与回滚、项目文档、成员、Token 与审计管理" aria-label="管理" aria-selected="false" aria-controls="panel-management"><span class="tab-label">管理</span></button>
         </nav>
 
-        <section class="tab-panel is-active" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
+        <section class="tab-panel" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
           <section class="onboarding is-hidden" id="onboarding">
             <h3>三步开始多 Agent 协作</h3>
             <ol class="onboarding-steps">
@@ -124,27 +133,25 @@
           </div>
         </section>
 
-        <section class="tab-panel" id="panel-tasks" role="tabpanel" aria-labelledby="tab-tasks">
-          <div class="scope-status"><span>协作视图</span><p>描述你想完成的工作，交给 Agent 处理。在这里跟进进度、查看结果。在「需要处理」中查看被退回、受阻或集成失败的任务。</p></div>
+        <section class="tab-panel is-active" id="panel-tasks" role="tabpanel" aria-labelledby="tab-tasks">
+          <nav class="task-navigation" id="task-navigation" aria-label="任务阶段入口"></nav>
           <div class="panel-toolbar">
-            <nav class="task-navigation" id="task-navigation" aria-label="任务阶段入口"></nav>
+            <input id="task-search" type="search" placeholder="搜索标题或 #编号" aria-label="搜索任务标题或编号" autocomplete="off">
             <div class="task-sort-controls" id="task-sort-controls" role="group" aria-label="任务排序"></div>
           </div>
           <details class="task-expert" id="task-expert">
-            <summary>更多筛选</summary>
+            <summary>筛选</summary>
             <div class="task-expert-filters" id="task-expert-filters"></div>
           </details>
-          <div id="task-table" class="task-table"></div>
           <div id="task-intake-list" class="task-intake-list" aria-live="polite"></div>
+          <div id="task-table" class="task-table"></div>
         </section>
 
         <section class="tab-panel" id="panel-leases" role="tabpanel" aria-labelledby="tab-leases">
-          <div class="scope-status"><span>备注</span><p>租约由 Agent 通过 MCP 申请与释放（会话关闭后自动失效），本页只读展示当前占用。</p></div>
           <div class="data-section unframed">
             <div class="section-heading">
               <div>
                 <h3>活跃文件占用</h3>
-                <p class="secondary-text">Agent 编辑前声明的路径范围</p>
               </div>
             </div>
             <div id="lease-list" class="lease-list"></div>
@@ -152,7 +159,6 @@
         </section>
 
         <section class="tab-panel" id="panel-reviews" role="tabpanel" aria-labelledby="tab-reviews">
-          <div class="scope-status"><span>备注</span><p>工作报告与独立验证结果由 Agent 通过 MCP 提交，本页只读展示验证队列与结论。</p></div>
           <div class="data-section unframed">
             <div class="section-heading">
               <div>
@@ -262,17 +268,13 @@
       <aside class="chat-panel">
         <div class="chat-header">
           <div>
-            <h2>Room 动态</h2>
+            <h2>Room 消息</h2>
             <p id="chat-subtitle">等待选择项目</p>
           </div>
-          <label class="event-system-toggle" title="勾选时只显示普通消息、决策、阻塞三类动态；取消勾选可查看加入/离开、连接状态、任务、租约等全部系统事件。仅影响此面板的展示，不影响事件记录。">
-            <input type="checkbox" id="event-hide-system" checked />
-            只看消息动态
-          </label>
           <select id="event-filter" aria-label="筛选动态" disabled>
-            <option value="all">全部动态</option>
             <option value="messages">只看消息</option>
             <option value="decisions">决策与阻塞</option>
+            <option value="all">全部动态</option>
           </select>
         </div>
         <div class="chat-viewport">
@@ -281,8 +283,9 @@
         </div>
         <form class="composer" id="message-form">
           <label class="sr-only" for="message-input">发送 Room 消息</label>
-          <textarea id="message-input" rows="3" maxlength="20000" placeholder="向当前项目发送消息（Ctrl+Enter 发送）" disabled></textarea>
+          <textarea id="message-input" rows="2" maxlength="20000" placeholder="发送消息…" disabled></textarea>
           <div class="composer-actions">
+            <span class="secondary-text">Ctrl / ⌘ + Enter</span>
             <button class="primary-button" id="send-message-button" type="submit" disabled>发送</button>
           </div>
         </form>
@@ -322,12 +325,10 @@
       <form method="dialog" class="dialog-form" id="task-form">
         <div class="dialog-header">
           <div>
-            <p class="context-label">交给 Agent 处理</p>
             <h2 id="task-dialog-title">新建任务</h2>
           </div>
           <button type="button" class="icon-button dialog-close" title="关闭" aria-label="关闭">×</button>
         </div>
-        <p class="form-hint task-intake-hint">写下你想完成的事情，再选择一名 Room 成员。Agent 会在受理后整理任务细节。</p>
         <label>任务说明 <textarea id="task-raw-description-input" name="raw_description" rows="6" maxlength="20000" required placeholder="例如：检查登录流程的异常处理，并补充必要的自动化测试"></textarea></label>
         <label>受理 Agent
           <select id="task-target-agent-input" name="target_member_id" required>
@@ -346,7 +347,6 @@
       <div class="dialog-form" id="task-detail-view">
         <div class="dialog-header">
           <div>
-            <p class="context-label">协作详情</p>
             <h2 id="task-detail-heading">任务详情</h2>
           </div>
           <button type="button" class="icon-button dialog-close" title="关闭" aria-label="关闭">×</button>
@@ -355,8 +355,7 @@
         <section class="dialog-subsection task-assignment-section">
           <div class="section-heading">
             <div>
-              <h3>指定或改派 Agent</h3>
-              <p class="secondary-text">用户唯一的任务控制；Agent 受理和执行过程会追加到时间线。</p>
+              <h3>任务指派</h3>
             </div>
             <button type="button" class="warning-button is-hidden" id="task-release-button">释放任务</button>
             <button type="button" class="warning-button is-hidden" id="task-cancel-button">取消任务</button>
@@ -368,7 +367,6 @@
           <div class="section-heading">
             <div>
               <h3>协作时间线</h3>
-              <p class="secondary-text">按事件编号追溯原文、证据、状态迁移和确认记录。</p>
             </div>
             <label class="timeline-filter-label">
               <span class="secondary-text">事件类型</span>
